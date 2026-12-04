@@ -94,13 +94,32 @@ def gpu_compute_types():
         return set()
 
 
+def whisper_model_class():
+    """faster-whisper's WhisperModel with its word alignment guarded (imported here, not at the top,
+    so --healthcheck and --help don't load it)."""
+    from faster_whisper import WhisperModel
+
+    class Model(WhisperModel):
+        def find_alignment(self, tokenizer, text_tokens, *args, **kwargs):
+            # When the speech left after VAD is a few ms over a 30 s window, the last window is a
+            # frame or two long. Whisper still decodes text for it (a hallucination), its alignment
+            # comes back empty, and faster-whisper 1.2.1 then raises IndexError indexing the empty
+            # array. No words for that window is the right answer: tx_words() then drops its text.
+            try:
+                return super().find_alignment(tokenizer, text_tokens, *args, **kwargs)
+            except IndexError:
+                return [[] for _ in text_tokens]
+
+    return Model
+
+
 def load_model(name, compute_type=None, threads=None, device="auto"):
     """Load Whisper on the GPU or the CPU; `model.model.device` ("cuda" or "cpu") says which it is.
 
     device "auto" uses the GPU if there is one and Whisper actually runs on it, else the CPU.
     "gpu" fails instead of falling back. compute_type None means float16 on a GPU (float32 if it
     can't do float16) and int8 on the CPU; a given one is used on either."""
-    from faster_whisper import WhisperModel
+    WhisperModel = whisper_model_class()
     if device != "cpu":
         types = gpu_compute_types()
         try:
@@ -477,18 +496,25 @@ class Transcriber:
             log(f"warning: transcription backlog {len(self.pending)} calls (last {dur:.1f}s call took {proc:.1f}s)")
 
     def transcribe(self, audio, prompt):
-        """Whisper segments for one call. If the GPU fails mid-run, moves to the CPU for good
-        (unless --device gpu) and transcribes the call there."""
+        """Whisper segments for one call. If the GPU fails on it, tries the call on the CPU (unless
+        --device gpu): if that works the GPU was the problem and the CPU model stays for good; if
+        the CPU fails too the call was, so the GPU model stays and the CPU's error is raised."""
         args = self.args
         try:
             return transcribe(self.model, audio, prompt, args.beam_size, word_timestamps=True)
         except Exception as e:
             if self.model.model.device == "cpu" or args.device != "auto":
                 raise
-            log(f"warning: GPU transcription failed ({e!r}); continuing on the CPU")
-        self.model = None
-        self.model = load_model(args.model, args.compute_type, args.threads, device="cpu")
-        return transcribe(self.model, audio, prompt, args.beam_size, word_timestamps=True)
+            log(f"warning: GPU transcription failed ({e!r}); trying this call on the CPU")
+        cpu = load_model(args.model, args.compute_type, args.threads, device="cpu")
+        try:
+            segments = transcribe(cpu, audio, prompt, args.beam_size, word_timestamps=True)
+        except Exception:
+            log("warning: the CPU failed on this call too, so it isn't the GPU; staying on the GPU")
+            raise
+        log("warning: the CPU transcribed it; continuing on the CPU")
+        self.model = cpu
+        return segments
 
     def next_call(self, now):
         """(path, time first seen) of the next call to transcribe: live calls first (oldest first),

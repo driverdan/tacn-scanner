@@ -173,7 +173,7 @@ The transcriber picks where Whisper runs when it starts (`WHISPER_DEVICE` in `co
 
 | `WHISPER_DEVICE` | What happens |
 |---|---|
-| `auto` (default) | The GPU if there is one and a test transcription works on it, otherwise the CPU. If the GPU fails later, the transcriber moves to the CPU and carries on. |
+| `auto` (default) | The GPU if there is one and a test transcription works on it, otherwise the CPU. If the GPU fails on a call later and the CPU can transcribe that call, the transcriber moves to the CPU and carries on. |
 | `cpu` | Always the CPU. |
 | `gpu` | The GPU, and the transcriber fails to start without one. |
 
