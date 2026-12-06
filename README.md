@@ -94,7 +94,7 @@ Encrypted calls are not recorded or transcribed.
 
 **To record more or fewer talkgroups**, edit `config/whitelist.tsv`, name any new ones in `config/talkgroups.tsv`, and run `docker compose restart trunk-recorder`.
 
-**SDR windows.** With RTL-SDRs, the first SDR (`SDR_*`, port 1234) is centered on 855.3125 MHz and covers 854.3875–856.2375, including the primary control channel. The second (`SDR2_*`, port 1235) is centered on 857.6 MHz and covers 856.7625–858.4375. trunk-recorder records only channels inside these windows. If you move the centers, keep each source's `digitalRecorders` equal to the number of site channels in its window (currently 7 and 9).
+**SDR windows.** With RTL-SDRs, the first SDR (`SDR_*`, port 1234) is centered on 855.3125 MHz and covers 854.3875–856.2375, including the primary control channel. The second (`SDR2_*`, port 1235) is centered on 857.6 MHz and covers 856.7625–858.4375. trunk-recorder records only channels inside these windows. Each source's `digitalRecorders` is how many calls it can record at once: 4 and 6, 10 in total, for windows that hold 7 and 9 site channels. A call that starts while every recorder on its source is busy is not recorded. An SDRplay RSP has one source with 10 recorders (`SDRPLAY_RECORDERS` in `render_config.py`).
 
 ### USB dongles
 

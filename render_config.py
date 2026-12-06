@@ -38,6 +38,9 @@ SDRPLAY = re.compile(r"(^|,)driver=sdrplay(,|$)")
 # SoapySDRPlay3 picks the IF filter from the rate, and below 6 MS/s that is 5 MHz or narrower,
 # which leaves little or nothing beyond the site's 4.05 MHz.
 SDRPLAY_RATE = 6000000
+# Digital recorders on the RSP's one source, i.e. how many calls it records at once. Fewer than
+# the site's 15 voice channels: a call that starts while all are busy is not recorded.
+SDRPLAY_RECORDERS = 10
 # SoapySDRPlay3's gain stages. Both are gain *reductions*: IFGR in dB, RFGR as an LNA state.
 SDRPLAY_GAINS = {"IFGR": (20, 59), "RFGR": (0, 9)}
 
@@ -107,7 +110,7 @@ def sdrplay_source(source, gains):
     # Centered on the site. No channel is within 100 kHz of the center, where a zero-IF receiver
     # has its DC spike.
     source.update(center=round((SITE[0] + SITE[-1]) / 2 * 1e6), rate=SDRPLAY_RATE,
-                  digitalRecorders=len(SITE), gainSettings=stages)
+                  digitalRecorders=SDRPLAY_RECORDERS, gainSettings=stages)
     del source["gain"]  # there is no overall gain: trunk-recorder sets the stages by name
 
 
