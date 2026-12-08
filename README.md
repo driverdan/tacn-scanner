@@ -7,14 +7,14 @@ Nothing plays live. Calls are recorded and transcribed, and the transcripts appe
 ## How it works
 
 ```
-2 × RTL-SDR (R820T) ── rtl_tcp 192.168.8.132:1234 and :1235, or plugged in over USB
-(or 1 × SDRplay RSP1B over USB)
-        │  IQ samples over TCP or USB
+SDRplay RSP1B on USB (the whole site in one 6 MHz window)
+(or 2 × RTL-SDR, over rtl_tcp or USB, one per half of the site)
+        │  IQ samples
         ▼
-trunk-recorder  (container, robotastic/trunk-recorder:5.2.1)
-  • follows the control channel, records every whitelisted call inside its two SDR windows
+trunk-recorder  (container, robotastic/trunk-recorder:5.2.1, plus the SDRplay driver)
+  • follows the control channel, records every whitelisted call inside its SDR windows
   • one WAV + one JSON per call → logs/trunk-recorder/media/
-        │  files
+        │  files (the same directory, or over NFS from the SDR machine)
         ▼
 transcriber  (container, built from the Dockerfile: tr_transcriber.py)
   • watches media/ for finished calls
@@ -22,26 +22,43 @@ transcriber  (container, built from the Dockerfile: tr_transcriber.py)
   • → its log + logs/trunk-recorder/transcripts.{txt,jsonl}
 ```
 
-Docker Compose (`compose.yaml`) runs both containers. They share nothing but the `logs/trunk-recorder/` directory, so either can be stopped, restarted or rebuilt without touching the other.
+Docker Compose (`compose.yaml`) runs both containers. They share nothing but the calls in `media/`, so either can be stopped, restarted or rebuilt without touching the other, and they can run on different machines.
+
+The current setup uses two machines: a Raspberry Pi 4 with the RSP1B runs trunk-recorder and exports `media/` over NFS, and a desktop (Ryzen AI 9 HX 370) runs the transcriber on its integrated GPU. See [Two machines](#two-machines).
 
 Each call is transcribed in one pass with word timestamps, then split back into its transmissions using the radio IDs in trunk-recorder's call JSON, so every transcript line says which radio spoke it.
 
 ## Requirements
 
-- **Two RTL-SDR dongles**, each either served over the network with `rtl_tcp` (one per port) or plugged into this machine (see [USB dongles](#usb-dongles)). The site's channels span about 4.05 MHz, more than one RTL-SDR can see, so it takes two. One dongle works but covers only 7 of the 16 channels. A single **SDRplay RSP1B** on USB covers the whole site instead (see [SDRplay RSP1B](#sdrplay-rsp1b)).
-- **Docker with Compose v2** (`docker compose version` must work; the old `docker-compose` 1.x doesn't work with current Docker). Your user must be in the `docker` group.
-- **A reasonably fast CPU.** Whisper runs on the CPU and takes about 3–4 s per call with large-v3, however short the call is. It can run on an AMD GPU instead (see [GPU](#gpu)), and uses the CPU whenever there is no GPU it can use.
+- **An SDR that covers the site.** The site's channels span about 4.05 MHz. Either:
+  - **An SDRplay RSP1B** on USB (what the scanner uses now). It covers all 16 channels at once. See [SDRplay RSP1B](#sdrplay-rsp1b).
+  - **Two RTL-SDR dongles**, each served over the network with `rtl_tcp` (one per port) or plugged in (see [USB dongles](#usb-dongles)). One RTL-SDR can't see the whole site, so each covers half; one dongle alone works but covers only 7 of the 16 channels.
+- **A machine for trunk-recorder**, next to the SDR. A Raspberry Pi 4 (2 GB) runs it with the RSP1B at 6 MS/s, but uses about 175% of its 400% CPU doing so and is close to its limit (see [SDRplay RSP1B](#sdrplay-rsp1b)). The trunk-recorder and SDRplay images build for arm64 and amd64.
+- **A machine for the transcriber** with a reasonably fast CPU. Whisper large-v3 takes about 3–4 s per call on the CPU, however short the call is, and needs a few GB of RAM. It can run on an AMD GPU instead (see [GPU](#gpu)), and uses the CPU whenever there is no GPU it can use. This can be the same machine as trunk-recorder if that one is fast enough; a Pi isn't.
+- **Docker with Compose v2** on both (`docker compose version` must work; the old `docker-compose` 1.x doesn't work with current Docker). Your user must be in the `docker` group.
 - For `testset.py` only: Python 3 with a venv (see [Measuring transcription accuracy](#measuring-transcription-accuracy)), and for `testset.py label` an audio player (`paplay`, `pw-play`, `aplay` or `ffplay`).
 
 ## Setup
 
-1. Set your SDRs' addresses in `config/scanner.conf` (see [Configuration](#configuration)). For dongles plugged into this machine, follow [USB dongles](#usb-dongles) or [SDRplay RSP1B](#sdrplay-rsp1b).
+1. Set up the SDR in `config/scanner.conf` (see [Configuration](#configuration)): follow [SDRplay RSP1B](#sdrplay-rsp1b), or for RTL-SDRs set their `rtl_tcp` addresses or follow [USB dongles](#usb-dongles).
 2. Create the directories the containers write to, so that they belong to you and not to root: `mkdir -p logs/trunk-recorder ~/.cache/huggingface`
 3. If your user ID isn't 1000 (`id -u`), put `SCANNER_UID=…` and `SCANNER_GID=…` in a `.env` file next to `compose.yaml`. The containers run as that user.
+4. Decide where the transcriber reads calls from: see [Two machines](#two-machines).
 
 The Whisper model (about 3 GB) downloads on the transcriber's first start, into `~/.cache/huggingface`.
 
+### Two machines
+
+`compose.yaml` is set up for the two-machine layout: the transcriber's `media/` is the `pi-media` volume, an NFS mount (read-only) of `/home/dan/tacn-scanner/logs/trunk-recorder/media` on 192.168.8.132. Everything else the transcriber writes (`transcripts.*`) stays in the local `logs/trunk-recorder/`.
+
+- **On the SDR machine**, clone the repo, configure the SDR, and run trunk-recorder only: `docker compose up -d trunk-recorder`. Export its `logs/trunk-recorder/media` over NFS to the transcriber's network, e.g. in `/etc/exports`: `/home/dan/tacn-scanner/logs/trunk-recorder/media  192.168.8.0/24(ro,no_subtree_check)`, then `sudo exportfs -ra`.
+- **On the transcriber machine**, change the address and path under `volumes: pi-media:` at the end of `compose.yaml` to match, and run the transcriber only: `docker compose up -d --build transcriber`. The host needs the NFS client (`sudo apt install nfs-common`). Don't start trunk-recorder there: its `scanner.conf` doesn't point at an SDR.
+
+**On one machine**, delete the `pi-media:/data/media:ro` line from the transcriber's `volumes` and the `volumes:` block at the end of `compose.yaml`. Both containers then share the local `logs/trunk-recorder/`, and `docker compose up -d --build` starts everything.
+
 ## Running
+
+On two machines, run `docker compose up -d trunk-recorder` on the SDR machine and `docker compose up -d --build transcriber` on the other; the commands below otherwise apply to whichever machine runs the service.
 
 ```bash
 docker compose up -d --build            # start everything (and rebuild the transcriber after a code change)
@@ -70,7 +87,7 @@ Everything goes under `logs/trunk-recorder/`:
 |---|---|
 | `transcripts.txt` | One plain-text line per transmission |
 | `transcripts.jsonl` | The same as JSON, with talkgroup, radio ID, timing and transcription time (`proc_s`). `wav` is the recording's path relative to this directory. `words` lists each word with Whisper's probability for it (0–1): on the test set 1.7% of words at 0.95 or above were wrong and 26% of those below 0.5, so a low value is a hint, not proof of an error |
-| `media/` | Each call's WAV and JSON from trunk-recorder |
+| `media/` | Each call's WAV and JSON from trunk-recorder (on the SDR machine, when there are two) |
 
 The containers' own output is in Docker's logs (`docker compose logs trunk-recorder` or `transcriber`), capped at 100 MB per container. `backlog` warnings from the transcriber mean Whisper can't keep up.
 
@@ -87,14 +104,14 @@ Encrypted calls are not recorded or transcribed.
 | `config/talkgroups.tsv` | `tgid<TAB>name`. Display names for talkgroups; may list more than the whitelist. |
 | `config/trunk-recorder.json` | trunk-recorder's config template: the SDR window centers, sample rates and recorder counts. Don't set device, gain or ppm here; they are filled in from `scanner.conf`. |
 | `config/prompts.json` | Optional per-talkgroup Whisper prompts (`{"default": "...", "groups": [{"name": ..., "tgids": [...], "prompt": "..."}]}`). Not present by default: per-agency prompts tested worse than the built-in one. |
-| `compose.yaml` | The containers. `TR_IMAGE` (environment or `.env`) picks another trunk-recorder image. |
+| `compose.yaml` | The containers, and the NFS volume the transcriber reads calls from (see [Two machines](#two-machines)). `TR_IMAGE` (environment or `.env`) picks another trunk-recorder image. |
 | `compose.usb.yaml` | Adds USB passthrough to trunk-recorder, for [USB dongles](#usb-dongles). |
 | `compose.sdrplay.yaml` | Builds and runs trunk-recorder with SDRplay support (`Dockerfile.sdrplay`), for an [SDRplay RSP1B](#sdrplay-rsp1b). |
 | `compose.rocm.yaml` | Builds and runs the transcriber with AMD GPU support, for Whisper on the [GPU](#gpu). |
 
 **To record more or fewer talkgroups**, edit `config/whitelist.tsv`, name any new ones in `config/talkgroups.tsv`, and run `docker compose restart trunk-recorder`.
 
-**SDR windows.** With RTL-SDRs, the first SDR (`SDR_*`, port 1234) is centered on 855.3125 MHz and covers 854.3875–856.2375, including the primary control channel. The second (`SDR2_*`, port 1235) is centered on 857.6 MHz and covers 856.7625–858.4375. trunk-recorder records only channels inside these windows. Each source's `digitalRecorders` is how many calls it can record at once: 4 and 6, 10 in total, for windows that hold 7 and 9 site channels. A call that starts while every recorder on its source is busy is not recorded. An SDRplay RSP has one source with 10 recorders (`SDRPLAY_RECORDERS` in `render_config.py`).
+**SDR windows.** An SDRplay RSP has one source centered on 856.4125 MHz that takes in the whole site, with 10 recorders (`SDRPLAY_RECORDERS` in `render_config.py`; the most seen in use at once so far is 8). With RTL-SDRs, the first SDR (`SDR_*`, port 1234) is centered on 855.3125 MHz and covers 854.3875–856.2375, including the primary control channel. The second (`SDR2_*`, port 1235) is centered on 857.6 MHz and covers 856.7625–858.4375. trunk-recorder records only channels inside these windows. Each source's `digitalRecorders` is how many calls it can record at once: 4 and 6, 10 in total, for windows that hold 7 and 9 site channels. A call that starts while every recorder on its source is busy is not recorded.
 
 ### USB dongles
 
@@ -128,7 +145,7 @@ Gain and ppm work as they do over `rtl_tcp`. This has been tested as far as the 
 
 ### SDRplay RSP1B
 
-One RSP1B plugged into this machine replaces both RTL-SDRs: it samples 6 MHz at once, centered on 856.4125 MHz, which takes in all 16 site channels. The other RSP models should work the same way but haven't been considered in detail.
+This is what the scanner runs on now, on a Raspberry Pi 4. One RSP1B replaces both RTL-SDRs: it samples 6 MHz at once, centered on 856.4125 MHz, which takes in all 16 site channels. The other RSP models should work the same way but haven't been considered in detail.
 
 The stock trunk-recorder image has no SDRplay driver, so `compose.sdrplay.yaml` builds one that does. The build downloads SDRplay's proprietary API (3.15.2) from sdrplay.com; by building the image you accept [SDRplay's license](https://www.sdrplay.com/api). Nothing from SDRplay has to be installed on the host. If the SDRplay API is installed there anyway, stop its service (`sudo systemctl disable --now sdrplay`), because only one service can hold the RSP.
 
@@ -165,7 +182,10 @@ The stock trunk-recorder image has no SDRplay driver, so `compose.sdrplay.yaml` 
 
 If trunk-recorder logs `no available RSP devices found`, the RSP isn't plugged in, step 1 hasn't taken effect (replug it), or another program or SDRplay service has it. Restart trunk-recorder after replugging the RSP.
 
-This has been tested as far as the image building and trunk-recorder loading the driver and asking SDRplay's API for a device, not with an RSP attached.
+**Known behaviour on the Pi 4:**
+
+- After the RSP is plugged in or powered up, trunk-recorder exits once while the RSP loads its firmware, and the restart policy brings it back. That is expected.
+- At 6 MS/s trunk-recorder uses about 175% CPU, close to what a Pi 4 can do. Once (2026-12-05) it started dropping samples (overflows, `O` in its log), the control channel decode rate fell to zero, and it kept cycling control channels without exiting or recording. Restarting the container then failed with `sdrplay_api_ServiceNotResponding`, and only unplugging and replugging the RSP fixed it. If calls stop appearing in `media/`, check `docker compose logs trunk-recorder` for this.
 
 ### GPU
 
@@ -206,8 +226,13 @@ NVIDIA GPUs aren't set up: the code would use one, but the image has no CUDA lib
 
 ### Tuning reception
 
+These notes are for the RTL-SDRs.
+
 - trunk-recorder logs `Requested Gain of 40.2 not supported, driver using: 0`. It's harmless: gr-osmosdr's rtl_tcp driver always reports 0, but the gain is applied. (USB dongles report the real gain.)
 - Uncorrected, both dongles read low by about 3.3 and 3.7 kHz (−3.9 and −4.3 ppm), so `SDR_PPM` and `SDR2_PPM` are −4. RTL-SDRs take whole ppm only, and trunk-recorder's `autoTune` corrects the remainder. If it starts warning that the AutoTune offset exceeds 3.5 ppm, take the `AutoTune:` values from `docker compose logs trunk-recorder` and add Hz ÷ center MHz to the ppm. The sign matters: the wrong sign doubles the error and the control channel barely decodes.
+
+For any SDR:
+
 - Each call JSON's `freq_error` and `freqList[].error_count` show tuning and decode quality.
 - Every talkgroup gets the default priority 1, so it can always be recorded as long as a recorder is free.
 
@@ -235,6 +260,18 @@ Results so far (2026-11-08, 187 clips, large-v3, on the CPU; [GPU](#gpu) has the
 - Current settings: **10.7% WER**. Most errors are in transmissions under 2 s (25%), against 12% at 2–5 s and 6% above.
 - Transcribing whole calls beats one transmission at a time: 10.7% vs 17.0%.
 - The built-in prompt of local vocabulary is worth 6 points (17.1% without it). Per-agency prompts, adding recent lines as context, and changing the VAD settings all made it worse.
+- Since then the set has grown to 277 speech clips; large-v3 on the CPU scores **10.0%** on all of them (2026-11-18).
+
+Other speech-to-text models, on the same 187 clips in call mode, all did worse than large-v3's 10.7%:
+
+| Model | WER |
+|---|---|
+| Whisper medium | 22.0% |
+| Cohere Transcribe 2.0 | 20.2% |
+| NVIDIA Parakeet TDT 0.6B v2 | 25.0% |
+| NVIDIA Parakeet TDT 0.6B v3 | 27.3% |
+
+CrisperWhisper was also tried and was worse on radio numbers and unit IDs. large-v3-turbo falls into repetition loops.
 
 ## Radio system
 
