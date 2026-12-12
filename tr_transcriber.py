@@ -7,8 +7,9 @@ call is over. This program watches for new call JSONs, transcribes the audio wit
 faster-whisper, and splits the text back into the call's transmissions (freqList/srcList)
 using word timestamps, so each line carries the radio ID that spoke it.
 
-Output is one record per transmission, written to <outdir>/transcripts.{txt,jsonl}.
-Calls already in transcripts.jsonl are never redone.
+Each call goes into the database (scanner_db.py: one calls row plus one transmissions row per
+transmission, with talkgroup, radio ID, timing, word probabilities and the call's audio path), and
+each transmission with text is printed as one line. Calls already in the database are never redone.
 
 Runs as the `transcriber` service in compose.yaml (see Dockerfile), or directly from the venv.
 SIGTERM/SIGINT finish the call in progress and exit 0.
@@ -26,6 +27,8 @@ from math import gcd
 
 import numpy as np
 from scipy.signal import resample_poly
+
+import scanner_db
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 # The image sets these to its mount points; from a checkout they default to the repo's own dirs.
@@ -376,19 +379,20 @@ def mtime_of(path):
 
 
 class Transcriber:
-    """Watches a trunk-recorder media dir and appends each finished call's transmissions to
-    <outdir>/transcripts.{txt,jsonl}. Calls already in transcripts.jsonl are skipped."""
+    """Watches a trunk-recorder media dir and stores each finished call and its transmissions in the
+    database. Calls already in the database are skipped."""
 
     def __init__(self, args):
         self.args = args
-        self.jsonl_path = os.path.join(args.outdir, "transcripts.jsonl")
-        self.txt_path = os.path.join(args.outdir, "transcripts.txt")
+        self.db = scanner_db.make_engine(args.db)
+        self.talkgroups = scanner_db.TalkgroupSync(self.db)
+        self.talkgroups.check()
         self.colors = TalkgroupColors() if use_color(args.color) else None
         self.prompts = Prompts(None if args.prompt is not None else args.prompts, args.context, args.context_window)
         if args.prompt is not None:
             self.prompts.default = args.prompt
         self.scanner = CallScanner(args.media_dir)
-        self.done = self._load_done()
+        self.done = scanner_db.done_calls(self.db)
         # trunk-recorder writes the call JSON first, then copies the WAV in from its temp dir, so a new
         # call waits in `pending` until its WAV exists and has stopped changing.
         self.pending = {}     # call JSON -> time first seen
@@ -397,19 +401,6 @@ class Transcriber:
         self.model = None
         self.stopping = False
         self.last_beat = 0.0
-
-    def _load_done(self):
-        done = set()
-        try:
-            with open(self.jsonl_path) as f:
-                for line in f:
-                    try:
-                        done.add(json.loads(line).get("call"))
-                    except (json.JSONDecodeError, AttributeError):
-                        pass  # e.g. a line cut short by a crash
-        except FileNotFoundError:
-            pass
-        return done
 
     def rel(self, path):
         return os.path.relpath(path, self.args.media_dir)
@@ -464,32 +455,31 @@ class Transcriber:
         proc = time.time() - started
 
         label = tag or f"TG {tg}"
-        wav_rel = os.path.relpath(audio_path, args.outdir)
-        recs, lines, shown = [], [], []
+        rows, shown = [], []
         for i, ((pos, length, rid, freq, errs), text, ws) in enumerate(zip(txs, texts, words)):
             if length is None:
                 nxt = txs[i + 1][0] if i + 1 < len(txs) else dur
                 length = max(0.0, nxt - pos)
-            ts = dt.datetime.fromtimestamp(t_call + pos)
             self.prompts.remember(tg, t_call + pos, text)
-            recs.append({
-                "time": ts.isoformat(timespec="seconds"), "duration": round(length, 2),
-                "tgid": tg, "tag": tag, "rid": rid, "freq": freq, "slot": call.get("tdma_slot", 0),
-                "text": text, "words": [[w.strip(), round(p, 3)] for w, p in ws] if text else [],
-                "model": args.model, "proc_s": round(proc, 2),
-                "error_count": errs, "call": key, "wav": wav_rel,
-            })
+            rows.append(scanner_db.Transmission(
+                idx=i, tgid=tg, start_time=t_call + pos, offset=round(pos, 3), duration=round(length, 2),
+                rid=rid, freq=freq, error_count=errs, text=text,
+                words=[[w.strip(), round(p, 3)] for w, p in ws] if text else []))
             if text:
+                ts = dt.datetime.fromtimestamp(t_call + pos)
                 header = (f"[{ts:%H:%M:%S}] {label}" + (f" ({tg})" if tag else "")
                           + (f" RID {rid}" if rid else "") + ":")
-                lines.append(f"{header} {text}")
-                shown.append(self.colors.paint(tg, header, text) if self.colors else lines[-1])
-        # One write per file, so a kill mid-call can't leave half of a call's records behind.
-        with open(self.jsonl_path, "a") as f:
-            f.write("".join(json.dumps(r) + "\n" for r in recs))
-        if lines:
-            with open(self.txt_path, "a") as f:
-                f.write("\n".join(lines) + "\n")
+                shown.append(self.colors.paint(tg, header, text) if self.colors else f"{header} {text}")
+        stop = call.get("stop_time_ms", call.get("stop_time", 0) * 1000) / 1000 or None
+        # One transaction per call, so a kill mid-call can't leave half of a call behind.
+        self.talkgroups.check()
+        scanner_db.save_call(self.db, scanner_db.Call(
+            json_path=key, audio_path=self.rel(audio_path), audio_type="wav", system=call.get("short_name"),
+            tgid=tg, talkgroup_tag=tag, start_time=t_call, stop_time=stop, duration=round(dur, 3),
+            freq=call.get("freq"), emergency=bool(call.get("emergency")),
+            text=" ".join(t for t in texts if t), model=args.model, device=self.model.model.device,
+            proc_s=round(proc, 2), transcribed_at=time.time(), meta=call), rows)
+        if shown:
             print("\n".join(shown), flush=True)
         self.done.add(key)
         if len(self.pending) > 3:
@@ -534,8 +524,37 @@ class Transcriber:
             return self.backlog.pop(), None
         return None, None
 
+    def import_old_transcripts(self):
+        """Import the transcripts.jsonl that earlier versions wrote, so --backfill doesn't transcribe every
+        call again. Runs until it has finished once (marked by transcripts.jsonl.imported next to it), so
+        an import that was stopped or crashed carries on at the next start; calls already in the
+        database are skipped."""
+        path = os.path.join(DATA_DIR, "transcripts.jsonl")
+        marker = path + ".imported"
+        if not os.path.exists(path) or os.path.exists(marker):
+            return
+        log(f"importing {path} first ({len(self.done)} calls already in the database)")
+
+        def progress(n, total):
+            self.heartbeat(time.time())
+            if n % 10000 == 0:
+                log(f"  imported {n}/{total} calls")
+            return not self.stopping
+
+        stats = scanner_db.import_jsonl(self.db, path, self.args.media_dir, progress=progress)
+        log(f"imported {stats['calls']} calls ({stats['transmissions']} transmissions; "
+            f"{stats['with_json']} with their call JSON)" + ("; stopped, the next start carries on" if stats["stopped"] else ""))
+        self.done = scanner_db.done_calls(self.db)
+        if not stats["stopped"]:
+            with open(marker, "w") as f:
+                f.write(f"{dt.datetime.now().isoformat(timespec='seconds')} imported {stats['calls']} calls\n")
+
     def run(self):
         args = self.args
+        self.import_old_transcripts()
+        if self.stopping:
+            log("stopped during the import")
+            return
         existing = [p for p in self.scanner.scan() if self.rel(p) not in self.done]
         if args.backfill:
             self.backlog = sorted(existing, key=mtime_of, reverse=True)
@@ -568,7 +587,7 @@ class Transcriber:
                         self.retry_at[path] = time.time() + 2
             except Exception as e:  # keep watching even if one call's audio is bad
                 log(f"error: {self.rel(path)}: {e!r}")
-        log(f"stopped: {len(self.done)} calls in {self.jsonl_path}")
+        log(f"stopped: {len(self.done)} calls in the database")
 
 
 def healthcheck(path):
@@ -583,7 +602,8 @@ def healthcheck(path):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--media-dir", default=os.path.join(DATA_DIR, "media"), help="trunk-recorder captureDir")
-    ap.add_argument("--outdir", default=DATA_DIR)
+    ap.add_argument("--db", default=None, metavar="URL",
+                    help="SQLAlchemy database URL (default: $SCANNER_DB_URL, else sqlite:///<data dir>/scanner.db)")
     ap.add_argument("--backfill", action="store_true",
                     help="also transcribe calls recorded before startup (oldest first; new calls jump the queue)")
     ap.add_argument("--once", action="store_true", help="transcribe all pending calls, then exit (implies --backfill)")
@@ -615,7 +635,6 @@ def main():
     if args.once:
         args.backfill = True
 
-    os.makedirs(args.outdir, exist_ok=True)
     os.makedirs(args.media_dir, exist_ok=True)
     transcriber = Transcriber(args)
     signal.signal(signal.SIGTERM, transcriber.stop)

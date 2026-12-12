@@ -2,7 +2,7 @@
 
 A local radio scanner for Chattanooga Police Department and other Hamilton County public-safety traffic. It records calls from the Tennessee Advanced Communications Network (TACN), a P25 trunked radio system, with [trunk-recorder](https://github.com/TrunkRecorder/trunk-recorder), and transcribes each call with Whisper as soon as it ends.
 
-Nothing plays live. Calls are recorded and transcribed, and the transcripts appear in the transcriber's log and in files.
+Calls are recorded and transcribed as soon as they end. The transcripts go into a database, and a web page shows them as they arrive, with each transmission's audio a click away. An HTTP API serves the same data.
 
 ## How it works
 
@@ -19,10 +19,15 @@ trunk-recorder  (container, robotastic/trunk-recorder:5.2.1, plus the SDRplay dr
 transcriber  (container, built from the Dockerfile: tr_transcriber.py)
   • watches media/ for finished calls
   • faster-whisper large-v3 (on the CPU, or an AMD GPU), one pass per call, split back per transmission
-  • → its log + logs/trunk-recorder/transcripts.{txt,jsonl}
+  • → logs/trunk-recorder/scanner.db (SQLite) + its log
+        │
+        ▼
+api  (container, api.py: FastAPI)
+  • web UI with live updates at http://127.0.0.1:8001
+  • transcripts by talkgroup, agency, category, radio ID, text and time; each call's audio (docs at /docs)
 ```
 
-Docker Compose (`compose.yaml`) runs both containers. They share nothing but the calls in `media/`, so either can be stopped, restarted or rebuilt without touching the other, and they can run on different machines.
+Docker Compose (`compose.yaml`) runs the containers. They share nothing but files in the run directory (the calls in `media/`, and the database), so any of them can be stopped, restarted or rebuilt without touching the others. trunk-recorder can run on a different machine.
 
 The current setup uses two machines: a Raspberry Pi 4 with the RSP1B runs trunk-recorder and exports `media/` over NFS, and a desktop (Ryzen AI 9 HX 370) runs the transcriber on its integrated GPU. See [Two machines](#two-machines).
 
@@ -49,16 +54,16 @@ The Whisper model (about 3 GB) downloads on the transcriber's first start, into 
 
 ### Two machines
 
-`compose.yaml` is set up for the two-machine layout: the transcriber's `media/` is the `pi-media` volume, an NFS mount (read-only) of `/home/dan/tacn-scanner/logs/trunk-recorder/media` on 192.168.8.132. Everything else the transcriber writes (`transcripts.*`) stays in the local `logs/trunk-recorder/`.
+`compose.yaml` is set up for the two-machine layout: the transcriber's and the API's `media/` is the `pi-media` volume, an NFS mount (read-only) of `/home/dan/tacn-scanner/logs/trunk-recorder/media` on 192.168.8.132. The database (`scanner.db`) stays in the local `logs/trunk-recorder/`, on the transcriber's machine; keep it on a local disk, as SQLite isn't safe on NFS.
 
 - **On the SDR machine**, clone the repo, configure the SDR, and run trunk-recorder only: `docker compose up -d trunk-recorder`. Export its `logs/trunk-recorder/media` over NFS to the transcriber's network, e.g. in `/etc/exports`: `/home/dan/tacn-scanner/logs/trunk-recorder/media  192.168.8.0/24(ro,no_subtree_check)`, then `sudo exportfs -ra`.
-- **On the transcriber machine**, change the address and path under `volumes: pi-media:` at the end of `compose.yaml` to match, and run the transcriber only: `docker compose up -d --build transcriber`. The host needs the NFS client (`sudo apt install nfs-common`). Don't start trunk-recorder there: its `scanner.conf` doesn't point at an SDR.
+- **On the transcriber machine**, change the address and path under `volumes: pi-media:` at the end of `compose.yaml` to match, and run the transcriber and the API: `docker compose up -d --build transcriber api`. The host needs the NFS client (`sudo apt install nfs-common`). Don't start trunk-recorder there: its `scanner.conf` doesn't point at an SDR.
 
-**On one machine**, delete the `pi-media:/data/media:ro` line from the transcriber's `volumes` and the `volumes:` block at the end of `compose.yaml`. Both containers then share the local `logs/trunk-recorder/`, and `docker compose up -d --build` starts everything.
+**On one machine**, delete the `pi-media:/data/media:ro` lines from the transcriber's and the API's `volumes` and the `volumes:` block at the end of `compose.yaml`. Both containers then share the local `logs/trunk-recorder/`, and `docker compose up -d --build` starts everything.
 
 ## Running
 
-On two machines, run `docker compose up -d trunk-recorder` on the SDR machine and `docker compose up -d --build transcriber` on the other; the commands below otherwise apply to whichever machine runs the service.
+On two machines, run `docker compose up -d trunk-recorder` on the SDR machine and `docker compose up -d --build transcriber api` on the other; the commands below otherwise apply to whichever machine runs the service.
 
 ```bash
 docker compose up -d --build            # start everything (and rebuild the transcriber after a code change)
@@ -68,6 +73,7 @@ docker compose down                     # stop everything
 
 docker compose up -d trunk-recorder     # record only
 docker compose stop transcriber         # stop transcribing, keep recording
+docker compose restart api              # the web UI and API alone (the transcriber doesn't need them)
 docker compose restart trunk-recorder   # after editing a talkgroup list or the SDR settings
 docker compose logs trunk-recorder-config   # which site channels each SDR window covers
 docker compose run --rm transcriber --once  # transcribe every untranscribed call, then exit
@@ -75,9 +81,9 @@ docker compose run --rm transcriber --once  # transcribe every untranscribed cal
 
 Both containers restart on their own after a crash or a reboot, until you stop them. Stopping the transcriber lets the call in progress finish first.
 
-The transcriber's log shows the transcripts, plus its warnings and errors. Each line is colored by talkgroup. The talkgroups share a 24-color palette in `whitelist.tsv` order, so the 25th talkgroup onward repeats a color. `tail -f logs/trunk-recorder/transcripts.txt` shows the same lines without color.
+The transcriber's log shows the transcripts, plus its warnings and errors. Each line is colored by talkgroup. The talkgroups share a 24-color palette in `whitelist.tsv` order, so the 25th talkgroup onward repeats a color.
 
-The transcriber remembers which calls it has finished, so restarting never transcribes a call twice. When it starts it first catches up on calls recorded while it was down, oldest first; new calls go ahead of that backlog. To skip the catch-up, remove `--backfill` from the transcriber's `command` in `compose.yaml`. `docker compose run --rm transcriber --help` lists its other options.
+The transcriber remembers which calls it has finished (they are in the database), so restarting never transcribes a call twice. When it starts it first catches up on calls recorded while it was down, oldest first; new calls go ahead of that backlog. To skip the catch-up, remove `--backfill` from the transcriber's `command` in `compose.yaml`. `docker compose run --rm transcriber --help` lists its other options.
 
 ### Output
 
@@ -85,31 +91,94 @@ Everything goes under `logs/trunk-recorder/`:
 
 | File | What |
 |---|---|
-| `transcripts.txt` | One plain-text line per transmission |
-| `transcripts.jsonl` | The same as JSON, with talkgroup, radio ID, timing and transcription time (`proc_s`). `wav` is the recording's path relative to this directory. `words` lists each word with Whisper's probability for it (0–1): on the test set 1.7% of words at 0.95 or above were wrong and 26% of those below 0.5, so a low value is a hint, not proof of an error |
+| `scanner.db` | The transcript database (SQLite, with its `-wal` and `-shm` files). See [Database](#database) |
 | `media/` | Each call's WAV and JSON from trunk-recorder (on the SDR machine, when there are two) |
+| `transcripts.txt`, `transcripts.jsonl` | Written by versions before the database, and no longer. The transcriber imports `transcripts.jsonl` when it starts, until the import has finished once (see [Upgrading from transcripts.jsonl](#upgrading-from-transcriptsjsonl)). After that they can be deleted |
+| `scanner.db.pre-autoincrement` | A copy of the database from before a one-time schema upgrade (ids that are never reused), made the first time the new transcriber or API opens a database created earlier. It can be deleted once things work |
+| `transcripts.jsonl.imported` | Marks that import as done. Delete it to import again (calls already in the database are skipped) |
 
 The containers' own output is in Docker's logs (`docker compose logs trunk-recorder` or `transcriber`), capped at 100 MB per container. `backlog` warnings from the transcriber mean Whisper can't keep up.
 
-Nothing deletes old recordings or transcripts: `media/` and the transcript files grow until you clear them.
+Nothing deletes old recordings or transcripts: `media/` and the database grow until you clear them. Deleting a recording from `media/` keeps its transcript, but the API can no longer serve its audio.
 
 Encrypted calls are not recorded or transcribed.
+
+### Database
+
+`scanner.db` has three tables:
+
+| Table | One row per | Holds |
+|---|---|---|
+| `talkgroups` | talkgroup | `tgid`, `name`, `agency`, `category` (`law`, `fire`, `ems`, `interop`), from `config/talkgroups.tsv` (reloaded when that file changes). A talkgroup heard but not listed there gets a row named by trunk-recorder's tag, with no agency or category |
+| `calls` | transcribed call | talkgroup, `start_time`/`stop_time`, `duration`, frequency, `emergency`, the joined `text`, the Whisper `model`, the `device` it ran on and how long it took (`proc_s`), the recording's `audio_path` and `json_path` (relative to `media/`), and trunk-recorder's whole call JSON (`meta`) |
+| `transmissions` | transmission (one radio keying up) | `call_id`, `idx` within the call, `rid` (radio ID), `offset` (seconds into the call's recording) and `duration`, `start_time`, frequency, `error_count`, `text`, and `words`: each word with Whisper's probability for it (0–1). On the test set 1.7% of words at 0.95 or above were wrong and 26% of those below 0.5, so a low value is a hint, not proof of an error |
+
+Times are Unix seconds. A call with no speech is stored too, with empty text, so that it isn't transcribed again.
+
+To query it directly: `sqlite3 logs/trunk-recorder/scanner.db`. To use another database (e.g. PostgreSQL), set `SCANNER_DB_URL` to an SQLAlchemy URL in `config/scanner.conf`; this needs its Python driver added to `requirements-api.txt`, and only SQLite has been tested.
+
+### Web UI
+
+http://127.0.0.1:8001 shows the newest 100 transmissions and adds new ones as the transcriber finishes them (within about a second); as each arrives, the oldest moves off the page. Each line has the time, the talkgroup (colored), its category, the radio ID and the text.
+
+- **Listen live** (the bar under the header, which stays at the top): ▶ plays new transmissions as they arrive, one after another, and ■ stops. Its own filters (category, agency, talkgroups, radio ID) choose what plays, independently of the list: e.g. play only fire and EMS while the list shows everything. The browser remembers them. While listening, the bar shows what is playing, how many are queued (beyond 20 the oldest are skipped), a skip button and the volume.
+- **Show** filters the list by category, agency, talkgroups (the picker groups them by agency), text, or radio ID. Clicking a talkgroup name or a radio ID filters to it. The filters are kept in the address, so a filtered view can be bookmarked.
+- **▶** on a line plays that transmission: the call's recording from the transmission's offset to its end. Click again to stop. While listening live, the queue carries on afterwards.
+- **Confidence** underlines words Whisper was unsure of: red below 50%, grey below 80%. Hover a word for its probability.
+- **Pause** stops adding lines while you read; a button shows how many arrived meanwhile.
+- **Older →** at the bottom pages back through history, 100 at a time, and **← Newer** returns. A page of history stays still: new transmissions are counted in a button that goes back to the latest. Changing a filter also goes back to the latest.
+- Transmissions of the same call are drawn together.
+
+The page gets updates over a WebSocket. If the connection drops, it reconnects on its own and catches up on what it missed. A call that the transcriber stores late (the backlog after a restart) appears in its place in time order, not at the top.
+
+### API
+
+The `api` service also serves the web UI and the database at http://127.0.0.1:8001, by default to this machine only. To reach it from other machines, put `API_ADDR=0.0.0.0` in `.env` (and `API_PORT=…` for another port), then `docker compose up -d api`. It has no authentication, so open it only to a network you trust. Interactive documentation, where every endpoint can be tried, is at http://127.0.0.1:8001/docs.
+
+| Endpoint | What |
+|---|---|
+| `GET /api/transmissions` | Transmissions with text, newest first, each with its talkgroup, agency, category, radio ID, time, and offset into the call's audio. `empty=true` includes those with no text, `words=true` adds word probabilities |
+| `GET /api/calls` | Calls, newest first. `transmissions=true` includes each call's transmissions; `emergency=true` only emergency calls |
+| `GET /api/calls/{id}` | One call with its transmissions and word probabilities; `meta=true` adds trunk-recorder's call JSON |
+| `GET /api/calls/{id}/audio` | The call's WAV. Supports range requests, so a player can seek to a transmission's `offset` |
+| `GET /api/talkgroups` | Talkgroups with their agency and category; filter with `category` and `agency` |
+| `WS /api/ws` | The live feed over a WebSocket, which the web UI uses. Connections from pages on other sites are refused (browsers send their `Origin`); clients that aren't browsers aren't affected. Send `{"type": "subscribe", "id": 1, "category": ["fire"], "after": 1234}` (also `tgid`, `agency`, `rid`, `q`), and again to change the filters. It sends `{"type": "transmission", "sub": 1, "data": {…}}` per new transmission (an `/api/transmissions` item with words), `ready` once transmissions after `after` have been replayed, `position` (the id to resume after) when idle, and `gap` if `after` is too far back to replay |
+| `GET /api/stream` | The same feed as [Server-Sent Events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events): `event: transmission` with one `/api/transmissions` item (with words) as `data`. Takes the same `tgid`, `category`, `agency`, `rid` and `q` filters. A reconnecting client resumes after its `Last-Event-ID`; `event: gap` means it missed too much to replay and should reload |
+| `GET /api/health` | `{"status": "ok", "latest_transcription": …}` when the database answers |
+
+The two list endpoints filter with `tgid`, `category`, `agency`, `rid` (radio ID), `q` (text contains, case-insensitive), `since` and `until` (ISO 8601 or Unix seconds), and take `order` (`desc` or `asc`), `limit` (up to 1000, default 100) and `offset`. Repeat a parameter to match any of its values. Each response has `items` and `next_offset`, which is `null` on the last page. Times in responses are ISO 8601 in the host's timezone, and each item's `ts` is the same time in Unix seconds. To page back through results that keep growing, pass the last item's `ts` and `id` as `before_time` and `before_id` (newest-first order only) instead of `offset`: unlike `until`, that never skips items with the same time. `/api/transmissions` also returns `last_id`, the newest transmission id when the page was read; subscribing to the live feed with `after` set to it misses nothing in between. Examples:
+
+```bash
+curl 'http://127.0.0.1:8001/api/transmissions?category=fire&category=ems&limit=20'
+curl 'http://127.0.0.1:8001/api/transmissions?tgid=1027&tgid=1029&tgid=1051&since=2026-12-11T08:00'
+curl 'http://127.0.0.1:8001/api/calls?agency=Hamilton%20County%20Sheriff&q=pursuit&transmissions=true'
+curl -o call.wav 'http://127.0.0.1:8001/api/calls/1234/audio'
+curl -N 'http://127.0.0.1:8001/api/stream?category=law'     # follow new law-enforcement transmissions
+```
+
+Most queries take tens of milliseconds on 400,000 transmissions; `q` reads every transmission's text and takes about a second.
+
+### Upgrading from transcripts.jsonl
+
+Before the database, the transcriber wrote `transcripts.jsonl` and `transcripts.txt`. When it starts, it imports `logs/trunk-recorder/transcripts.jsonl` before anything else, so that `--backfill` doesn't transcribe every recorded call again. If the import is stopped or fails partway, the next start carries on where it left off; once it has finished, it writes `transcripts.jsonl.imported` and doesn't import again. It reads each call's JSON from `media/` where it is still there; otherwise the call's start comes from its file name and each transmission's offset from the old whole-second times, which are up to a second early. The import of 185,000 calls takes about a minute without the call JSONs and longer over NFS with them. Its progress is in `docker compose logs transcriber`.
+
+To run the import by hand instead (it skips calls already in the database): `docker compose run --rm --entrypoint python transcriber /app/scanner_db.py import-jsonl`.
 
 ## Configuration
 
 | File | What |
 |---|---|
-| `config/scanner.conf` | Your settings, as plain `KEY=value` lines: the SDRs (`SDR_HOST`/`SDR_PORT` or a full `SDR_ARGS`, `SDR_GAINS`, `SDR_PPM`, and the `SDR2_*` equivalents), `WHISPER_MODEL` and `WHISPER_DEVICE` (see [GPU](#gpu)). Leave `SDR2_PORT` empty to run on the first dongle alone. Apply a change with `docker compose up -d`. |
+| `config/scanner.conf` | Your settings, as plain `KEY=value` lines: the SDRs (`SDR_HOST`/`SDR_PORT` or a full `SDR_ARGS`, `SDR_GAINS`, `SDR_PPM`, and the `SDR2_*` equivalents), `WHISPER_MODEL` and `WHISPER_DEVICE` (see [GPU](#gpu)), and optionally `SCANNER_DB_URL` (see [Database](#database)). Leave `SDR2_PORT` empty to run on the first dongle alone. Apply a change with `docker compose up -d`. |
 | `config/whitelist.tsv` | The talkgroups to record, one ID per line. Read at startup, so run `docker compose restart trunk-recorder` after editing. |
-| `config/talkgroups.tsv` | `tgid<TAB>name`. Display names for talkgroups; may list more than the whitelist. |
+| `config/talkgroups.tsv` | `tgid<TAB>name<TAB>agency<TAB>category`. Display names for talkgroups, and the agency and category (`law`, `fire`, `ems`, `interop`) that the API filters on; may list more than the whitelist. The transcriber reloads it into the database when it changes. |
 | `config/trunk-recorder.json` | trunk-recorder's config template: the SDR window centers, sample rates and recorder counts. Don't set device, gain or ppm here; they are filled in from `scanner.conf`. |
 | `config/prompts.json` | Optional per-talkgroup Whisper prompts (`{"default": "...", "groups": [{"name": ..., "tgids": [...], "prompt": "..."}]}`). Not present by default: per-agency prompts tested worse than the built-in one. |
-| `compose.yaml` | The containers, and the NFS volume the transcriber reads calls from (see [Two machines](#two-machines)). `TR_IMAGE` (environment or `.env`) picks another trunk-recorder image. |
+| `compose.yaml` | The containers, and the NFS volume the transcriber and API read calls from (see [Two machines](#two-machines)). `TR_IMAGE` (environment or `.env`) picks another trunk-recorder image; `API_ADDR` and `API_PORT` where the API listens. |
 | `compose.usb.yaml` | Adds USB passthrough to trunk-recorder, for [USB dongles](#usb-dongles). |
 | `compose.sdrplay.yaml` | Builds and runs trunk-recorder with SDRplay support (`Dockerfile.sdrplay`), for an [SDRplay RSP1B](#sdrplay-rsp1b). |
 | `compose.rocm.yaml` | Builds and runs the transcriber with AMD GPU support, for Whisper on the [GPU](#gpu). |
 
-**To record more or fewer talkgroups**, edit `config/whitelist.tsv`, name any new ones in `config/talkgroups.tsv`, and run `docker compose restart trunk-recorder`.
+**To record more or fewer talkgroups**, edit `config/whitelist.tsv`, name any new ones in `config/talkgroups.tsv` (with their agency and category), and run `docker compose restart trunk-recorder`.
 
 **SDR windows.** An SDRplay RSP has one source centered on 856.4125 MHz that takes in the whole site, with 10 recorders (`SDRPLAY_RECORDERS` in `render_config.py`; the most seen in use at once so far is 8). With RTL-SDRs, the first SDR (`SDR_*`, port 1234) is centered on 855.3125 MHz and covers 854.3875–856.2375, including the primary control channel. The second (`SDR2_*`, port 1235) is centered on 857.6 MHz and covers 856.7625–858.4375. trunk-recorder records only channels inside these windows. Each source's `digitalRecorders` is how many calls it can record at once: 4 and 6, 10 in total, for windows that hold 7 and 9 site channels. A call that starts while every recorder on its source is busy is not recorded.
 
@@ -244,7 +313,7 @@ For any SDR:
 python3 -m venv --system-site-packages venv
 ./venv/bin/pip install -r requirements.txt 'brotli>=1.2'
 
-./venv/bin/python testset.py label --add 50    # sample 50 transmissions, play each and type the correct text
+./venv/bin/python testset.py label --add 50    # sample 50 transmissions from the database, play each and type the correct text
 ./venv/bin/python testset.py score --drafts    # WER of the live transcripts (no Whisper run)
 ./venv/bin/python testset.py score             # re-transcribe the labelled clips with current settings
 ./venv/bin/python testset.py score --set vad_filter=False --name no-vad   # try a faster-whisper option

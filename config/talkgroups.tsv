@@ -1,44 +1,46 @@
-1027	HC CPD A (Adam Dispatch)
-1029	HC CPD B (Baker Dispatch)
-1051	HC CPD C (Charlie Dispatch)
-1031	HC CPD INFO
-1035	HC CPD Car-to-Car
-1041	HC CPD Special Ops
-1043	HC CPD City Net 2
-1049	HC CPD City Net 1
-1053	HC CPD Detectives
-1055	HC CPD SWAT 1
-1569	HC CPD Tac 1
-1571	HC CPD Tac 2
-1573	HC CPD Tac 3
-1061	HC CFD Dispatch
-1075	HC CFD Fireground 1
-1077	HC CFD Fireground 2
-1223	HCSO Dispatch East
-1225	HCSO Dispatch West
-1307	HC County Net 1
-1309	HC County Net 2
-1169	HC Disaster 1
-1137	CHA Airport Police Disp
-1141	CHA Airport Police Tac
-1139	CHA Airport Fire Disp
-1143	CHA Airport Fire Tac (Crash)
-1491	HCSO Info
-1323	HCSO Talk
-1227	HCSO CID
-1229	HCSO Narcotics
-2061	HCSO Narcotics/Special Ops
-1233	HCSO SWAT 1
-1493	HCSO SWAT 2
-1235	HCSO Fugitive
-1237	HCSO Civil
-1281	HCSO Park Rangers
-1395	HCSO Court Security
-1325	HCSO Jail Ops
-1241	HC Fire Dispatch Main
-1165	HC EMS Main
-1191	East Ridge PD Main
-1367	Soddy-Daisy PD Main
-1401	UTC Police Dispatch
-1389	Erlanger Life Force Disp
-1391	Erlanger Life Force MedNet
+# tgid	name	agency	category (law, fire, ems, interop). Agency and category are optional;
+# the transcriber loads them into the database, and the API filters on them.
+1027	HC CPD A (Adam Dispatch)	Chattanooga PD	law
+1029	HC CPD B (Baker Dispatch)	Chattanooga PD	law
+1051	HC CPD C (Charlie Dispatch)	Chattanooga PD	law
+1031	HC CPD INFO	Chattanooga PD	law
+1035	HC CPD Car-to-Car	Chattanooga PD	law
+1041	HC CPD Special Ops	Chattanooga PD	law
+1043	HC CPD City Net 2	Chattanooga PD	law
+1049	HC CPD City Net 1	Chattanooga PD	law
+1053	HC CPD Detectives	Chattanooga PD	law
+1055	HC CPD SWAT 1	Chattanooga PD	law
+1569	HC CPD Tac 1	Chattanooga PD	law
+1571	HC CPD Tac 2	Chattanooga PD	law
+1573	HC CPD Tac 3	Chattanooga PD	law
+1061	HC CFD Dispatch	Chattanooga Fire	fire
+1075	HC CFD Fireground 1	Chattanooga Fire	fire
+1077	HC CFD Fireground 2	Chattanooga Fire	fire
+1223	HCSO Dispatch East	Hamilton County Sheriff	law
+1225	HCSO Dispatch West	Hamilton County Sheriff	law
+1307	HC County Net 1	Hamilton County	interop
+1309	HC County Net 2	Hamilton County	interop
+1169	HC Disaster 1	Hamilton County	interop
+1137	CHA Airport Police Disp	CHA Airport Police	law
+1141	CHA Airport Police Tac	CHA Airport Police	law
+1139	CHA Airport Fire Disp	CHA Airport Fire	fire
+1143	CHA Airport Fire Tac (Crash)	CHA Airport Fire	fire
+1491	HCSO Info	Hamilton County Sheriff	law
+1323	HCSO Talk	Hamilton County Sheriff	law
+1227	HCSO CID	Hamilton County Sheriff	law
+1229	HCSO Narcotics	Hamilton County Sheriff	law
+2061	HCSO Narcotics/Special Ops	Hamilton County Sheriff	law
+1233	HCSO SWAT 1	Hamilton County Sheriff	law
+1493	HCSO SWAT 2	Hamilton County Sheriff	law
+1235	HCSO Fugitive	Hamilton County Sheriff	law
+1237	HCSO Civil	Hamilton County Sheriff	law
+1281	HCSO Park Rangers	Hamilton County Sheriff	law
+1395	HCSO Court Security	Hamilton County Sheriff	law
+1325	HCSO Jail Ops	Hamilton County Sheriff	law
+1241	HC Fire Dispatch Main	Hamilton County Fire	fire
+1165	HC EMS Main	Hamilton County EMS	ems
+1191	East Ridge PD Main	East Ridge PD	law
+1367	Soddy-Daisy PD Main	Soddy-Daisy PD	law
+1401	UTC Police Dispatch	UTC Police	law
+1389	Erlanger Life Force Disp	Erlanger Life Force	ems
+1391	Erlanger Life Force MedNet	Erlanger Life Force	ems

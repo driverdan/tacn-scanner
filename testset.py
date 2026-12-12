@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a hand-labelled test set of radio transmissions and measure Whisper's word error rate on it.
 
-  testset.py label --add 50        sample 50 more transmissions from trunk-recorder's calls, then label them
+  testset.py label --add 50        sample 50 more transmissions from the transcript database, then label them
   testset.py label                 label whatever is still unlabelled
   testset.py score --drafts        WER of the live transcripts saved at sampling time (no Whisper run)
   testset.py score                 re-transcribe the labelled clips with the current settings and report WER
@@ -125,13 +125,14 @@ def call_start(call):
     return dt.datetime.fromtimestamp(call.get("start_time_ms", call.get("start_time", 0) * 1000) / 1000)
 
 
-def sample(d, tr_dir, n, min_dur, seed):
-    """Add up to n random, not-yet-sampled transmissions from trunk-recorder's transcripts to clips.jsonl."""
+def sample(d, tr_dir, n, min_dur, seed, db=None):
+    """Add up to n random, not-yet-sampled transmissions from the transcript database to clips.jsonl."""
+    import scanner_db
     from tr_transcriber import load_call, transmissions, wav_of
     clips_path = os.path.join(d, "clips.jsonl")
     have = {c["id"] for c in read_jsonl(clips_path)}
     by_call = collections.OrderedDict()
-    records = read_jsonl(os.path.join(tr_dir, "transcripts.jsonl"))
+    records = list(scanner_db.transcript_records(scanner_db.make_engine(db)))
     for r in records:
         if r.get("call"):
             by_call.setdefault(r["call"], []).append(r)
@@ -524,7 +525,9 @@ def main():
     lp.add_argument("--blank", action="store_true",
                     help="start each prompt empty instead of prefilled with the live transcript (less anchoring)")
     lp.add_argument("--tr-dir", default=os.path.join(ROOT, "logs", "trunk-recorder"),
-                    help="trunk-recorder output dir (media/ and transcripts.jsonl)")
+                    help="trunk-recorder output dir (media/)")
+    lp.add_argument("--db", metavar="URL", help="transcript database (default: $SCANNER_DB_URL, else "
+                                                "sqlite:///logs/trunk-recorder/scanner.db)")
     lp.add_argument("--min-dur", type=float, default=0.5, help="don't sample transmissions shorter than this")
     lp.add_argument("--seed", type=int, help="random seed for sampling")
 
@@ -558,7 +561,7 @@ def main():
     os.makedirs(args.dir, exist_ok=True)
     if args.command == "label":
         if args.add:
-            sample(args.dir, args.tr_dir, args.add, args.min_dur, args.seed)
+            sample(args.dir, args.tr_dir, args.add, args.min_dur, args.seed, args.db)
         label(args.dir, args.blank)
     elif args.command == "compare":
         compare(args.dir, args.files)

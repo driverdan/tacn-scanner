@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Scanner</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='%2334d399'/></svg>">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="sticky" class="sticky">
+    <header class="top">
+      <h1>Scanner</h1>
+      <span id="status" class="status connecting" title="Connection to the live feed">Connecting</span>
+      <span id="latest" class="muted" title="When the transcriber last stored a call"></span>
+      <span class="spacer"></span>
+      <label class="toggle" title="Underline words Whisper was unsure of">
+        <input type="checkbox" id="confidence" checked> Confidence
+      </label>
+      <button id="pause" type="button" title="Stop adding new transmissions to the list">Pause</button>
+    </header>
+
+    <section id="listen" class="listen" aria-label="Listen live">
+      <div class="listen-controls">
+        <button id="listen-btn" class="listen-btn" type="button" aria-pressed="false"
+                title="Play new transmissions as they arrive">
+          <span class="icon" aria-hidden="true">▶</span><span class="label">Listen live</span>
+        </button>
+        <span class="filter-label muted">Play</span>
+        <div id="listen-filters" class="filter-set"></div>
+      </div>
+      <div id="now" class="now" hidden>
+        <span id="now-info" class="now-info"></span>
+        <span id="queue" class="muted"></span>
+        <button id="skip" type="button" title="Skip to the next transmission" aria-label="Skip">⏭</button>
+        <label class="volume" title="Volume"><span aria-hidden="true">🔊</span>
+          <input id="volume" type="range" min="0" max="1" step="0.05" aria-label="Volume">
+        </label>
+      </div>
+    </section>
+  </div>
+
+  <nav class="filters" aria-label="Filter the list">
+    <span class="filter-label muted">Show</span>
+    <div id="list-filters" class="filter-set"></div>
+  </nav>
+
+  <button id="new-banner" class="new-banner" type="button" hidden></button>
+
+  <main>
+    <ol id="feed" class="feed" aria-live="polite"></ol>
+    <p id="empty" class="muted center" hidden>No transmissions match.</p>
+    <nav class="pager" aria-label="Pages">
+      <button id="newer" type="button" hidden>← Newer</button>
+      <span id="page-label" class="muted"></span>
+      <button id="older" type="button" hidden>Older →</button>
+    </nav>
+  </main>
+
+  <audio id="player" preload="none"></audio>
+  <script src="app.js"></script>
+</body>
+</html>

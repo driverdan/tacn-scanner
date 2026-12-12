@@ -1,0 +1,10 @@
+# The API's pip packages (api.py, scanner_db.py), pinned. The transcriber image installs these too,
+# through requirements.txt, because it writes the database with scanner_db.py.
+fastapi==0.167.0
+starlette==1.10.0
+pydantic==2.14.4
+pydantic_core==2.50.5
+uvicorn==0.56.0
+# uvicorn's WebSocket support (/api/ws)
+websockets==17.4
+sqlalchemy==2.1.10

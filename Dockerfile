@@ -1,12 +1,14 @@
-# Whisper transcriber (tr_transcriber.py). Built and run by compose.yaml as the `transcriber` service.
+# Whisper transcriber (tr_transcriber.py) and the transcript API (api.py). Built and run by compose.yaml
+# as the `transcriber` and `api` services.
 #
 # Ubuntu 24.04 with its own numpy and scipy packages, not python:slim with PyPI wheels, on purpose:
 # that is the stack the test set results were measured on. The PyPI numpy wheel (OpenBLAS) rounds the
 # mel features differently from Ubuntu's build (reference BLAS), which flips close beam-search choices
 # and scored 12.3% WER against 10.7% on the same clips.
 #
-# Stages: `base` is the whole CPU image, `rocm` adds AMD GPU support (compose.rocm.yaml builds it),
-# and the last stage is `base` again so that a plain build still gives the CPU image.
+# Stages: `base` is the whole CPU transcriber image, `rocm` adds AMD GPU support (compose.rocm.yaml
+# builds it), `api` is the small API image (no Whisper), and the last stage is `base` again so that a
+# plain build still gives the CPU transcriber image.
 FROM ubuntu:24.04 AS base
 
 RUN apt-get update \
@@ -24,11 +26,11 @@ ENV PATH=/opt/venv/bin:$PATH \
     HOME=/tmp
 
 WORKDIR /app
-COPY requirements.txt .
+COPY requirements.txt requirements-api.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
-COPY tr_transcriber.py .
+COPY tr_transcriber.py scanner_db.py ./
 
-# /data: trunk-recorder's run dir (media/ in, transcripts out). /config: the repo's config/ (read-only).
+# /data: trunk-recorder's run dir (media/ in, scanner.db out). /config: the repo's config/ (read-only).
 # /models: Hugging Face cache, so the Whisper model is downloaded once.
 VOLUME ["/data", "/models"]
 USER 1000:1000
@@ -68,5 +70,26 @@ RUN curl -fsSL -o /tmp/ct2.zip \
     && rm -rf /tmp/ct2 /tmp/ct2.zip
 ENV LD_LIBRARY_PATH=/opt/rocm-${ROCM_VERSION}/lib
 USER 1000:1000
+
+
+# The API and the web UI: reads the database the transcriber writes, and serves the calls' audio from /data/media.
+FROM python:3.12-slim AS api
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    SCANNER_CONFIG_DIR=/config \
+    SCANNER_DATA_DIR=/data \
+    HOME=/tmp
+WORKDIR /app
+COPY requirements-api.txt .
+RUN pip install --no-cache-dir -r requirements-api.txt
+COPY scanner_db.py api.py ./
+COPY web/ ./web/
+VOLUME ["/data"]
+USER 1000:1000
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5)"]
+# Open live feeds (browsers on /api/ws, curl on /api/stream) never end on their own: give them 3 s on shutdown.
+ENTRYPOINT ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "3"]
 
 FROM base

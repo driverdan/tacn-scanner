@@ -8,3 +8,5 @@ onnxruntime==1.31.1
 tokenizers==0.23.3
 av==19.0.2
 huggingface_hub==2.4.0
+# The database (scanner_db.py) and the API. None of these depend on numpy.
+-r requirements-api.txt

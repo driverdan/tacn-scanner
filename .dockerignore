@@ -1,5 +1,9 @@
 # The images need only these; everything else (logs/ is gigabytes) stays out of the build context.
 *
 !requirements.txt
+!requirements-api.txt
 !tr_transcriber.py
+!scanner_db.py
+!api.py
+!web/
 !sdrplay-entrypoint.sh

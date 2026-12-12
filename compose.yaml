@@ -4,10 +4,11 @@
 #   docker compose logs -f transcriber  follow the transcripts
 #   docker compose down                 stop everything
 #
-# The two long-running services share only the run directory (logs/trunk-recorder/):
+# The long-running services share only the run directory (logs/trunk-recorder/):
 #   trunk-recorder  records calls into media/
-#   transcriber     watches media/ and writes transcripts.{txt,jsonl}
-# Either can be stopped, restarted or rebuilt without the other. The transcriber catches up on
+#   transcriber     watches media/ and writes each call to the database, scanner.db
+#   api             the web UI (http://127.0.0.1:8001), and the database and the calls' audio over HTTP
+# Any of them can be stopped, restarted or rebuilt without the others. The transcriber catches up on
 # calls recorded while it was down.
 #
 # Settings: config/scanner.conf. Containers run as SCANNER_UID:SCANNER_GID (default 1000:1000);
@@ -68,6 +69,26 @@ services:
     command: ["--backfill", "--color", "always"]
     restart: unless-stopped
     stop_grace_period: 2m    # SIGTERM lets the call in progress finish
+    logging: *logging
+
+  api:    # also serves the web UI at /
+    build:
+      context: .
+      target: api
+    image: scanner-api
+    container_name: scanner-api
+    user: "${SCANNER_UID:-1000}:${SCANNER_GID:-1000}"
+    init: true
+    env_file: config/scanner.conf    # SCANNER_DB_URL, if set
+    volumes:
+      - ./logs/trunk-recorder:/data    # scanner.db (read and write: SQLite's WAL needs it)
+      - pi-media:/data/media:ro        # the recordings it serves
+      - /etc/localtime:/etc/localtime:ro    # times in the host's timezone
+    # Only this machine can reach it by default. To open it to the network, put API_ADDR=0.0.0.0 in .env:
+    # it has no authentication.
+    ports:
+      - "${API_ADDR:-127.0.0.1}:${API_PORT:-8001}:8000"
+    restart: unless-stopped
     logging: *logging
 
 volumes:
