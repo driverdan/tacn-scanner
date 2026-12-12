@@ -16,6 +16,7 @@ Standard library only.
 """
 import csv
 import json
+import math
 import os
 import re
 import sys
@@ -53,10 +54,22 @@ def setting(name, default=""):
     return (os.environ.get(name) or "").strip() or default
 
 
+def number(name, default):
+    """A numeric setting as a float; exits with a message naming it if it isn't one."""
+    value = setting(name, default)
+    try:
+        x = float(value)
+    except ValueError:
+        x = None
+    if x is None or not math.isfinite(x):
+        sys.exit(f"{name}={value}: must be a number")
+    return x
+
+
 def devices():
     """[(osmosdr device string, gain string, ppm)] for the configured dongles."""
     host, port = setting("SDR_HOST"), setting("SDR_PORT", "1234")
-    gains, ppm = setting("SDR_GAINS", "LNA:40"), setting("SDR_PPM", "0.0")
+    gains, ppm = setting("SDR_GAINS", "LNA:40"), number("SDR_PPM", "0.0")
     args = setting("SDR_ARGS")
     if not args:
         if not host:
@@ -70,7 +83,7 @@ def devices():
             sys.exit("SDR2_HOST must be set when SDR2_PORT is")
         args2 = f"rtl_tcp={host2}:{port2}"
     if args2:
-        devs.append((args2, setting("SDR2_GAINS", gains), setting("SDR2_PPM", ppm)))
+        devs.append((args2, setting("SDR2_GAINS", gains), number("SDR2_PPM", str(ppm))))
 
     # compose.usb.yaml sets SDR_USB. Without its passthrough trunk-recorder would only find no device.
     usb = [a for a, _, _ in devs if LOCAL_DEVICE.match(a)]
@@ -129,10 +142,10 @@ def main():
     if len(devs) > len(cfg["sources"]):
         sys.exit(f"{len(devs)} SDRs configured but trunk-recorder.json has {len(cfg['sources'])} sources")
     cfg["sources"] = cfg["sources"][:len(devs)]
-    for s, (args, gains, ppm) in zip(cfg["sources"], devs):
+    for s, (args, gains, ppm) in zip(cfg["sources"], devs, strict=True):
         gain = re.search(r"(-?\d+(?:\.\d+)?)", gains)  # osmosdr "LNA:40" -> 40
         gain = float(gain.group(1)) if gain else 40
-        s.update(device=args, ppm=float(ppm), gain=min(R820T_GAINS, key=lambda g: abs(g - gain)))
+        s.update(device=args, ppm=ppm, gain=min(R820T_GAINS, key=lambda g: abs(g - gain)))
         if SDRPLAY.search(args):
             sdrplay_source(s, gains)
 
@@ -143,8 +156,8 @@ def main():
         for row in csv.reader(f, delimiter="\t"):
             if row and row[0].strip().isdigit():
                 tags[int(row[0])] = row[1] if len(row) > 1 else ""
-    with open(os.path.join(CONFIG_DIR, "whitelist.tsv")) as f:
-        wl = [int(line.split()[0]) for line in f if line.strip() and line.split()[0].isdigit()]
+    with open(os.path.join(CONFIG_DIR, "whitelist.tsv")) as f:  # tgid first; '#' starts a comment
+        wl = [int(tok[0]) for line in f if (tok := line.split("#", 1)[0].split()) and tok[0].isdigit()]
     if not wl:
         sys.exit("config/whitelist.tsv lists no talkgroups")
 

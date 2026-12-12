@@ -142,11 +142,11 @@ The `api` service also serves the web UI and the database at http://127.0.0.1:80
 | `GET /api/calls/{id}` | One call with its transmissions and word probabilities; `meta=true` adds trunk-recorder's call JSON |
 | `GET /api/calls/{id}/audio` | The call's WAV. Supports range requests, so a player can seek to a transmission's `offset` |
 | `GET /api/talkgroups` | Talkgroups with their agency and category; filter with `category` and `agency` |
-| `WS /api/ws` | The live feed over a WebSocket, which the web UI uses. Connections from pages on other sites are refused (browsers send their `Origin`); clients that aren't browsers aren't affected. Send `{"type": "subscribe", "id": 1, "category": ["fire"], "after": 1234}` (also `tgid`, `agency`, `rid`, `q`), and again to change the filters. It sends `{"type": "transmission", "sub": 1, "data": {…}}` per new transmission (an `/api/transmissions` item with words), `ready` once transmissions after `after` have been replayed, `position` (the id to resume after) when idle, and `gap` if `after` is too far back to replay |
-| `GET /api/stream` | The same feed as [Server-Sent Events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events): `event: transmission` with one `/api/transmissions` item (with words) as `data`. Takes the same `tgid`, `category`, `agency`, `rid` and `q` filters. A reconnecting client resumes after its `Last-Event-ID`; `event: gap` means it missed too much to replay and should reload |
-| `GET /api/health` | `{"status": "ok", "latest_transcription": …}` when the database answers |
+| `WS /api/ws` | The live feed over a WebSocket, which the web UI uses. Connections from pages on other sites are refused (browsers send their `Origin`); clients that aren't browsers aren't affected. Send `{"type": "subscribe", "id": 1, "category": ["fire"], "after": 1234}` (also `tgid`, `agency`, `rid`, `q`), and again to change the filters. It sends `{"type": "transmission", "sub": 1, "data": {…}}` per new transmission (an `/api/transmissions` item with words), `ready` once transmissions after `after` have been replayed (its `last_id` is where to resume, even when it is lower than `after`), `position` (the id to resume after) when idle, and `gap` if `after` is too far back to replay or the database was replaced (reload the list). A message it can't accept gets `{"type": "error"}` |
+| `GET /api/stream` | The same feed as [Server-Sent Events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events): `event: transmission` with one `/api/transmissions` item (with words) as `data`. Takes the same `tgid`, `category`, `agency`, `rid` and `q` filters. A reconnecting client resumes after its `Last-Event-ID`; `event: gap` means it missed too much to replay, or the database was replaced, and should reload |
+| `GET /api/health` | `{"status": "ok", "latest_transcription": …}` when the database answers. `latest_transcription` is null when none of the newest 20,000 calls was transcribed here (e.g. right after importing `transcripts.jsonl`) |
 
-The two list endpoints filter with `tgid`, `category`, `agency`, `rid` (radio ID), `q` (text contains, case-insensitive), `since` and `until` (ISO 8601 or Unix seconds), and take `order` (`desc` or `asc`), `limit` (up to 1000, default 100) and `offset`. Repeat a parameter to match any of its values. Each response has `items` and `next_offset`, which is `null` on the last page. Times in responses are ISO 8601 in the host's timezone, and each item's `ts` is the same time in Unix seconds. To page back through results that keep growing, pass the last item's `ts` and `id` as `before_time` and `before_id` (newest-first order only) instead of `offset`: unlike `until`, that never skips items with the same time. `/api/transmissions` also returns `last_id`, the newest transmission id when the page was read; subscribing to the live feed with `after` set to it misses nothing in between. Examples:
+The two list endpoints filter with `tgid`, `category`, `agency`, `rid` (radio ID), `q` (text contains, case-insensitive), `since` and `until` (ISO 8601 or Unix seconds), and take `order` (`desc` or `asc`), `limit` (up to 1000, default 100) and `offset`. `q` takes up to 200 characters and a repeated parameter up to 500 values; beyond that the API answers 422. Repeat a parameter to match any of its values. Each response has `items` and `next_offset`, which is `null` on the last page. Times in responses are ISO 8601 in the host's timezone, and each item's `ts` is the same time in Unix seconds. To page back through results that keep growing, pass the last item's `ts` and `id` as `before_time` and `before_id` (newest-first order only) instead of `offset`: unlike `until`, that never skips items with the same time. `/api/transmissions` also returns `last_id`, the newest transmission id when the page was read; subscribing to the live feed with `after` set to it misses nothing in between. Examples:
 
 ```bash
 curl 'http://127.0.0.1:8001/api/transmissions?category=fire&category=ems&limit=20'
@@ -169,7 +169,7 @@ To run the import by hand instead (it skips calls already in the database): `doc
 | File | What |
 |---|---|
 | `config/scanner.conf` | Your settings, as plain `KEY=value` lines: the SDRs (`SDR_HOST`/`SDR_PORT` or a full `SDR_ARGS`, `SDR_GAINS`, `SDR_PPM`, and the `SDR2_*` equivalents), `WHISPER_MODEL` and `WHISPER_DEVICE` (see [GPU](#gpu)), and optionally `SCANNER_DB_URL` (see [Database](#database)). Leave `SDR2_PORT` empty to run on the first dongle alone. Apply a change with `docker compose up -d`. |
-| `config/whitelist.tsv` | The talkgroups to record, one ID per line. Read at startup, so run `docker compose restart trunk-recorder` after editing. |
+| `config/whitelist.tsv` | The talkgroups to record, one ID per line; `#` starts a comment. Read at startup, so run `docker compose restart trunk-recorder` after editing. |
 | `config/talkgroups.tsv` | `tgid<TAB>name<TAB>agency<TAB>category`. Display names for talkgroups, and the agency and category (`law`, `fire`, `ems`, `interop`) that the API filters on; may list more than the whitelist. The transcriber reloads it into the database when it changes. |
 | `config/trunk-recorder.json` | trunk-recorder's config template: the SDR window centers, sample rates and recorder counts. Don't set device, gain or ppm here; they are filled in from `scanner.conf`. |
 | `config/prompts.json` | Optional per-talkgroup Whisper prompts (`{"default": "...", "groups": [{"name": ..., "tgids": [...], "prompt": "..."}]}`). Not present by default: per-agency prompts tested worse than the built-in one. |
@@ -341,6 +341,18 @@ Other speech-to-text models, on the same 187 clips in call mode, all did worse t
 | NVIDIA Parakeet TDT 0.6B v3 | 27.3% |
 
 CrisperWhisper was also tried and was worse on radio numbers and unit IDs. large-v3-turbo falls into repetition loops.
+
+## Development
+
+The code has a test suite and a lint configuration; neither needs Docker, the SDRs or the Whisper model. With the venv from [Measuring transcription accuracy](#measuring-transcription-accuracy):
+
+```bash
+./venv/bin/pip install -r requirements-dev.txt   # pytest and ruff
+./venv/bin/python -m pytest                       # a few seconds
+./venv/bin/ruff check .
+```
+
+The tests don't measure transcription accuracy; `testset.py` does. `AGENTS.md` has the details for changing the code.
 
 ## Radio system
 

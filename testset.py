@@ -122,7 +122,8 @@ def call_context(idx, tgid, start, call_key):
 
 
 def call_start(call):
-    return dt.datetime.fromtimestamp(call.get("start_time_ms", call.get("start_time", 0) * 1000) / 1000)
+    from scanner_db import call_start_time
+    return dt.datetime.fromtimestamp(call_start_time(call))
 
 
 def sample(d, tr_dir, n, min_dur, seed, db=None):
@@ -219,7 +220,7 @@ _CMD = re.compile(r"(?::([rcnxsq])|^([rcnxsq]))\s*$", re.IGNORECASE)  # ":r" at 
 
 
 def label(d, blank):
-    import readline  # noqa: F401  (gives input() line editing and the prefilled draft)
+    import readline  # gives input() line editing and the prefilled draft
     pool = read_jsonl(os.path.join(d, "clips.jsonl"))
     labels = latest_labels(d)
     todo = [c for c in pool if c["id"] not in labels]
@@ -241,7 +242,7 @@ def label(d, blank):
             player.play(clip)
             prefill = "" if blank else c["draft"]
             while True:
-                readline.set_startup_hook(lambda: readline.insert_text(prefill))
+                readline.set_startup_hook(lambda: readline.insert_text(prefill))  # noqa: B023 (runs before the loop moves on)
                 try:
                     line = input("> ")
                 finally:
@@ -408,12 +409,12 @@ def run_whisper(d, clips, args):
 
 def evaluate(labels, pool, hyps):
     rows = []
-    for l in labels:
-        c = pool[l["id"]]
-        ref, hyp = normalize(l["text"]), normalize(hyps[l["id"]])
+    for lab in labels:
+        c = pool[lab["id"]]
+        ref, hyp = normalize(lab["text"]), normalize(hyps[lab["id"]])
         s, dl, ins = align(ref, hyp)
-        rows.append({"id": l["id"], "status": l["status"], "tag": c["tag"], "error_count": c.get("error_count"),
-                     "duration": round(c["end"] - c["start"], 2), "ref": l["text"], "hyp": hyps[l["id"]],
+        rows.append({"id": lab["id"], "status": lab["status"], "tag": c["tag"], "error_count": c.get("error_count"),
+                     "duration": round(c["end"] - c["start"], 2), "ref": lab["text"], "hyp": hyps[lab["id"]],
                      "words": len(ref), "sub": s, "del": dl, "ins": ins})
     return rows
 
@@ -431,9 +432,9 @@ def fmt(rs, nd=1):
 def current_labels(d):
     """(clips by id, labels to score, number left out as unintelligible)"""
     pool = {c["id"]: c for c in read_jsonl(os.path.join(d, "clips.jsonl"))}
-    labels = [l for l in latest_labels(d).values() if l["id"] in pool]
-    skipped = sum(l["status"] == "unintelligible" for l in labels)
-    return pool, [l for l in labels if l["status"] != "unintelligible"], skipped
+    labels = [lab for lab in latest_labels(d).values() if lab["id"] in pool]
+    skipped = sum(lab["status"] == "unintelligible" for lab in labels)
+    return pool, [lab for lab in labels if lab["status"] != "unintelligible"], skipped
 
 
 def compare(d, files):
@@ -448,11 +449,11 @@ def compare(d, files):
             runs.append((name, lines[0].get("summary", ""), {r["id"]: r["hyp"] for r in lines[1:]}))
     if not runs:
         sys.exit("no results yet: run testset.py score")
-    common = [l for l in labels if all(l["id"] in hyps for _, _, hyps in runs)]
+    common = [lab for lab in labels if all(lab["id"] in hyps for _, _, hyps in runs)]
     print(f"{len(common)} labelled clips scored in all {len(runs)} runs (current labels)\n")
     width = max(len(n) for n, _, _ in runs)
     print(f"{'run':<{width}}    WER    sub  del  ins  empty   <2s   2-5s    5s+")
-    for name, summary, hyps in runs:
+    for name, _summary, hyps in runs:
         rows = evaluate(common, pool, hyps)
         speech = [r for r in rows if r["status"] == "ok"]
         cols = [fmt([r for r in rows if lo <= r["duration"] < hi], 0) for lo, hi in ((0, 2), (2, 5), (5, 1e9))]
@@ -465,7 +466,7 @@ def score(d, args):
     pool, labels, skipped = current_labels(d)
     if not labels:
         sys.exit("no labelled clips yet: run testset.py label --add 50")
-    clips = [pool[l["id"]] for l in labels]
+    clips = [pool[lab["id"]] for lab in labels]
     if args.drafts:
         hyps = {c["id"]: c["draft"] for c in clips}
         desc = f"live transcripts saved at sampling ({', '.join(sorted({str(c['draft_model']) for c in clips}))})"
@@ -516,6 +517,7 @@ def score(d, args):
 
 
 def main():
+    from tr_transcriber import DATA_DIR, PROMPTS_FILE  # $SCANNER_DATA_DIR and $SCANNER_CONFIG_DIR, as the transcriber
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dir", default=os.path.join(ROOT, "testset"), help="test set directory")
     sub = ap.add_subparsers(dest="command", required=True)
@@ -524,10 +526,10 @@ def main():
     lp.add_argument("--add", type=int, default=0, metavar="N", help="sample N more transmissions first")
     lp.add_argument("--blank", action="store_true",
                     help="start each prompt empty instead of prefilled with the live transcript (less anchoring)")
-    lp.add_argument("--tr-dir", default=os.path.join(ROOT, "logs", "trunk-recorder"),
-                    help="trunk-recorder output dir (media/)")
+    lp.add_argument("--tr-dir", default=DATA_DIR, help="trunk-recorder output dir (media/; default: $SCANNER_DATA_DIR, "
+                                                       "else logs/trunk-recorder)")
     lp.add_argument("--db", metavar="URL", help="transcript database (default: $SCANNER_DB_URL, else "
-                                                "sqlite:///logs/trunk-recorder/scanner.db)")
+                                                "sqlite:///<tr-dir default>/scanner.db)")
     lp.add_argument("--min-dur", type=float, default=0.5, help="don't sample transmissions shorter than this")
     lp.add_argument("--seed", type=int, help="random seed for sampling")
 
@@ -538,15 +540,16 @@ def main():
                          "clip: each transmission alone")
     sp.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                     help="override a faster-whisper transcribe() option, e.g. vad_filter=False (repeatable)")
-    sp.add_argument("--model", default=os.environ.get("WHISPER_MODEL", "large-v3"))
+    sp.add_argument("--model", default=os.environ.get("WHISPER_MODEL") or "large-v3")
     sp.add_argument("--device", choices=["auto", "gpu", "cpu"], default=os.environ.get("WHISPER_DEVICE") or "auto",
                     help="auto: the GPU if Whisper runs on it, else the CPU (default: $WHISPER_DEVICE, else auto)")
     sp.add_argument("--compute-type", help="default: float16 on a GPU, int8 on the CPU")
     sp.add_argument("--threads", type=int, default=max(1, (os.cpu_count() or 4) // 2))
     sp.add_argument("--beam-size", type=int, default=5)
     sp.add_argument("--prompt", help="one initial prompt for every clip (default: per talkgroup from --prompts)")
-    sp.add_argument("--prompts", default=os.path.join(ROOT, "config", "prompts.json"),
-                    help="per-talkgroup prompts file (DEFAULT_PROMPT for all if it doesn't exist)")
+    sp.add_argument("--prompts", default=PROMPTS_FILE,
+                    help="per-talkgroup prompts file (default: $SCANNER_CONFIG_DIR/prompts.json, else config/; "
+                         "DEFAULT_PROMPT for all if it doesn't exist)")
     sp.add_argument("--context", type=int, default=0, metavar="N",
                     help="append the last N live lines from the clip's talkgroup to the prompt")
     sp.add_argument("--context-window", type=float, default=300.0, metavar="SEC",

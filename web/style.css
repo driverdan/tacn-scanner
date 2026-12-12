@@ -159,6 +159,7 @@ main { max-width: 1100px; margin: 0 auto; padding: 8px 16px 40px; }
 .cat-interop { color: var(--interop); }
 .text { overflow-wrap: anywhere; }
 .rid { cursor: pointer; }
+.tg button.rid { background: none; border: 0; border-radius: 0; padding: 0; }
 .rid:hover { text-decoration: underline; }
 .show-conf .w-low { text-decoration: underline dotted var(--bad); text-underline-offset: 3px; color: #f3c6c6; }
 .show-conf .w-mid { text-decoration: underline dotted #6b7280; text-underline-offset: 3px; }

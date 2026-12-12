@@ -88,6 +88,9 @@ services:
     # it has no authentication.
     ports:
       - "${API_ADDR:-127.0.0.1}:${API_PORT:-8001}:8000"
+    # The network-facing service needs no privileges at all: it reads files and listens above 1024.
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
     logging: *logging
 

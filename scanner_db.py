@@ -28,8 +28,7 @@ import sqlite3
 import sys
 import time
 
-from sqlalchemy import (JSON, Boolean, Float, ForeignKey, Index, Integer, String, Text, create_engine, event,
-                        select)
+from sqlalchemy import JSON, Boolean, Float, ForeignKey, Index, Integer, String, Text, create_engine, event, make_url, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
 from sqlalchemy.schema import CreateIndex, CreateTable
@@ -176,10 +175,11 @@ def migrate_autoincrement(path):
 
 def make_engine(url=None):
     """An engine for `url` (default_url()), with the tables created if they don't exist yet."""
-    url = url or default_url()
-    if url.startswith("sqlite:///") and not url.startswith("sqlite:///:memory:"):
-        os.makedirs(os.path.dirname(os.path.abspath(url[len("sqlite:///"):])), exist_ok=True)
-        migrate_autoincrement(url[len("sqlite:///"):])
+    url = make_url(url or default_url())
+    # A file database (not :memory:, and not a sqlite3 "file:" URI, whose database part isn't a plain path).
+    if url.get_backend_name() == "sqlite" and url.database not in (None, "", ":memory:") and not url.query.get("uri"):
+        os.makedirs(os.path.dirname(os.path.abspath(url.database)), exist_ok=True)
+        migrate_autoincrement(url.database)
     engine = create_engine(url)
     if engine.dialect.name == "sqlite":
         @event.listens_for(engine, "connect")
@@ -259,6 +259,16 @@ class TalkgroupSync:
 
 # ---------------------------------------------------------------- calls
 
+def call_start_time(call):
+    """A trunk-recorder call JSON's start, epoch seconds: start_time_ms if it has one, else start_time."""
+    return call.get("start_time_ms", call.get("start_time", 0) * 1000) / 1000
+
+
+def call_stop_time(call):
+    """A call JSON's stop, epoch seconds, like call_start_time(); None if it has neither (or only zeros)."""
+    return (call.get("stop_time_ms") or (call.get("stop_time") or 0) * 1000) / 1000 or None
+
+
 def done_calls(engine):
     """The json_path of every call in the database."""
     with Session(engine) as s:
@@ -273,8 +283,7 @@ def save_call(engine, call, txs):
                 ensure_talkgroup(s, call.tgid, call.talkgroup_tag)
                 call.transmissions = txs
                 s.add(call)
-        except IntegrityError:
-            s.rollback()
+        except IntegrityError:  # s.begin() has rolled back already
             if s.scalar(select(Call.id).where(Call.json_path == call.json_path)) is not None:
                 return False
             raise
@@ -352,7 +361,7 @@ def import_jsonl(engine, path, media_dir, batch=500, progress=None):
             tgid = (meta or {}).get("talkgroup") or r0.get("tgid") or (int(m.group(1)) if m else 0)
             tag = (meta or {}).get("talkgroup_tag") or r0.get("tag") or ""
             if meta:
-                t_call = meta.get("start_time_ms", meta.get("start_time", 0) * 1000) / 1000
+                t_call = call_start_time(meta)
             elif m:
                 t_call = float(m.group(2))
             else:
@@ -379,7 +388,7 @@ def import_jsonl(engine, path, media_dir, batch=500, progress=None):
             s.add(Call(
                 json_path=key, audio_path=key[:-len(".json")] + ".wav", system=(meta or {}).get("short_name")
                 or key.split("/", 1)[0], tgid=tgid, talkgroup_tag=tag, start_time=t_call,
-                stop_time=((meta.get("stop_time_ms") or meta.get("stop_time", 0) * 1000) / 1000 or None) if meta else None,
+                stop_time=call_stop_time(meta) if meta else None,
                 duration=(txs[-1].offset + (last.get("duration") or 0)) if txs else None,
                 freq=(meta or {}).get("freq") or r0.get("freq"), emergency=bool((meta or {}).get("emergency")),
                 text=" ".join(t.text for t in txs if t.text), model=r0.get("model"), proc_s=r0.get("proc_s"),

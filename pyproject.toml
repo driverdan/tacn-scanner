@@ -1,0 +1,47 @@
+# Tool configuration only: the project isn't a package (the images copy the scripts in by name).
+# Tests: ./venv/bin/python -m pytest    Lint: ./venv/bin/ruff check .    (requirements-dev.txt)
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+xfail_strict = true
+faulthandler_timeout = 60    # a hung test (e.g. a WebSocket waiting for a message) dumps its stack
+
+[tool.ruff]
+line-length = 130            # the code's own limit: its longest lines are 126-129 characters
+target-version = "py312"     # the images' Python (Ubuntu 24.04's, and python:3.12-slim)
+extend-exclude = ["venv", "logs", "testset"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes
+    "I",        # isort
+    "B",        # bugbear
+    "UP",       # pyupgrade (to 3.12)
+    "C4",       # comprehensions
+    "SIM",      # simplify
+    "PIE",
+    "RUF",
+    "ASYNC",    # blocking calls in async code (api.py's feed)
+    "LOG",
+    "T10",      # leftover debugger calls
+]
+ignore = [
+    "SIM105",   # contextlib.suppress instead of try/except/pass: both styles are used, neither is wrong
+    "B008",     # a default computed once at import is intended (TalkgroupColors' whitelist path)
+    "C408",     # dict(a=1) for keyword-style option sets (tr_transcriber.transcribe())
+    "RUF005",   # [*a, b] instead of a + [b]: style
+    "SIM905",   # "a b c".split() for word lists: easier to edit than a list literal
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Imports inside functions are deliberate (see AGENTS.md: faster-whisper loads only with a model, and
+# scanner_db imports tr_transcriber, which needs numpy, only for the import), so pylint's PLC0415 stays
+# out of the selection.
+"tests/*" = [
+    "E402",     # conftest sets the environment before the project's modules are imported
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["api", "scanner_db", "tr_transcriber", "render_config", "testset"]

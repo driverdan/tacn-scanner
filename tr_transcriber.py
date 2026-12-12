@@ -30,10 +30,8 @@ from scipy.signal import resample_poly
 
 import scanner_db
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-# The image sets these to its mount points; from a checkout they default to the repo's own dirs.
-CONFIG_DIR = os.environ.get("SCANNER_CONFIG_DIR") or os.path.join(ROOT, "config")
-DATA_DIR = os.environ.get("SCANNER_DATA_DIR") or os.path.join(ROOT, "logs", "trunk-recorder")
+# $SCANNER_CONFIG_DIR and $SCANNER_DATA_DIR (the image's mount points), else the repo's config/, logs/trunk-recorder/.
+CONFIG_DIR, DATA_DIR = scanner_db.CONFIG_DIR, scanner_db.DATA_DIR
 PENDING_TIMEOUT = 120  # seconds a new call may wait for its WAV
 HEALTH_MAX_AGE = 120   # seconds without a heartbeat before --healthcheck fails (one call takes far less)
 
@@ -178,8 +176,8 @@ class TalkgroupColors:
     The palette is 24 xterm-256 colors that read on a dark background, so with more whitelisted
     talkgroups than that a color is shared by two, the later one from the tail of the whitelist."""
 
-    PALETTE = [196, 202, 214, 226, 154, 46, 48, 51, 39, 33, 63, 99,
-               135, 171, 201, 205, 210, 223, 229, 157, 123, 117, 147, 219]
+    PALETTE = (196, 202, 214, 226, 154, 46, 48, 51, 39, 33, 63, 99,
+               135, 171, 201, 205, 210, 223, 229, 157, 123, 117, 147, 219)
     STEP = 7  # coprime with len(PALETTE): visits every color before repeating
 
     def __init__(self, whitelist=os.path.join(CONFIG_DIR, "whitelist.tsv")):
@@ -298,31 +296,53 @@ def read_wav(path):
 
 
 class CallScanner:
-    """Finds new call JSONs under the media dir, listing only directories whose mtime changed."""
+    """Finds new call JSONs under the media dir. A directory whose mtime hasn't changed costs one stat:
+    its subdirectories are remembered (a new one changes its mtime), and its files were seen already.
 
-    def __init__(self, root):
-        self.root = root
-        self.dir_mtimes = {}
+    A directory is listed when its mtime changes, and once more after that mtime has been observed
+    unchanged for `settle` seconds (local monotonic time, so the file server's clock doesn't matter).
+    That second listing catches an entry added just after the first one in the same mtime tick, or
+    hidden from it by NFS attribute caching. Until then the directory is treated as unchanged."""
+
+    SETTLE = 5.0  # seconds; well over NFS's attribute cache time (actimeo=1)
+
+    def __init__(self, root, settle=SETTLE, clock=time.monotonic):
+        self.root, self.settle, self.clock = root, settle, clock
+        self.dirs = {}  # path -> [mtime_ns, time that mtime was first seen, [subdirs], listed since it settled]
         self.seen = set()
 
     def scan(self):
-        found = []
+        """The paths of call JSONs not returned by an earlier scan."""
+        found, visited, now = [], set(), self.clock()
         stack = [self.root]
         while stack:
             d = stack.pop()
             try:
                 mtime = os.stat(d).st_mtime_ns
-                entries = list(os.scandir(d))
             except OSError:  # removed since it was listed, or unreadable
                 continue
-            changed = self.dir_mtimes.get(d) != mtime
-            self.dir_mtimes[d] = mtime
+            visited.add(d)
+            state = self.dirs.get(d)
+            if state is None or state[0] != mtime:
+                state = self.dirs[d] = [mtime, now, None, False]
+            elif state[3] or now - state[1] < self.settle:
+                stack.extend(state[2])
+                continue
+            else:
+                state[3] = True  # the settling listing
+            try:
+                entries = list(os.scandir(d))
+            except OSError:
+                del self.dirs[d]
+                continue
+            state[2] = [e.path for e in entries if e.is_dir()]
+            stack.extend(state[2])
             for e in entries:
-                if e.is_dir():
-                    stack.append(e.path)  # subdirs may have changed even if this one didn't
-                elif changed and e.name.endswith(".json") and e.path not in self.seen:
+                if e.name.endswith(".json") and e.path not in self.seen and not e.is_dir():
                     self.seen.add(e.path)
                     found.append(e.path)
+        if self.dirs.keys() - visited:  # forget removed directories
+            self.dirs = {d: s for d, s in self.dirs.items() if d in visited}
         return found
 
 
@@ -423,25 +443,32 @@ class Transcriber:
             self.args.health_file = None
 
     def process(self, path):
-        """Transcribe one call. Returns False if its WAV isn't complete yet (try again later)."""
+        """Transcribe and store one call. True when finished with it (stored, already stored, or skipped);
+        False if its WAV isn't complete yet (try again later). Raises if the call failed."""
         args, key = self.args, self.rel(path)
         if key in self.done:
-            return
+            return True
         try:
             call = load_call(path)
         except (OSError, json.JSONDecodeError) as e:
             log(f"warning: skipping {key}: {e}")
-            return
+            return True
+        if not isinstance(call, dict):
+            log(f"warning: skipping {key}: not a call JSON")
+            return True
         if call.get("encrypted"):
-            return
+            return True
+        tg, tag = call.get("talkgroup"), call.get("talkgroup_tag") or ""
+        if type(tg) is not int:  # calls.tgid can't be empty: don't spend Whisper on a call that can't be stored
+            log(f"warning: skipping {key}: talkgroup {tg!r} is not a number")
+            return True
         audio_path = wav_of(path)
         if not os.path.exists(audio_path):
             log(f"warning: skipping {key}: no .wav (is compressWav on?)")
-            return
+            return True
 
         txs = transmissions(call)
-        t_call = call.get("start_time_ms", call.get("start_time", 0) * 1000) / 1000
-        tg, tag = call.get("talkgroup"), call.get("talkgroup_tag") or ""
+        t_call = scanner_db.call_start_time(call)
         started = time.time()
         try:
             audio = read_wav(audio_path)
@@ -456,7 +483,7 @@ class Transcriber:
 
         label = tag or f"TG {tg}"
         rows, shown = [], []
-        for i, ((pos, length, rid, freq, errs), text, ws) in enumerate(zip(txs, texts, words)):
+        for i, ((pos, length, rid, freq, errs), text, ws) in enumerate(zip(txs, texts, words, strict=True)):
             if length is None:
                 nxt = txs[i + 1][0] if i + 1 < len(txs) else dur
                 length = max(0.0, nxt - pos)
@@ -470,7 +497,7 @@ class Transcriber:
                 header = (f"[{ts:%H:%M:%S}] {label}" + (f" ({tg})" if tag else "")
                           + (f" RID {rid}" if rid else "") + ":")
                 shown.append(self.colors.paint(tg, header, text) if self.colors else f"{header} {text}")
-        stop = call.get("stop_time_ms", call.get("stop_time", 0) * 1000) / 1000 or None
+        stop = scanner_db.call_stop_time(call)
         # One transaction per call, so a kill mid-call can't leave half of a call behind.
         self.talkgroups.check()
         scanner_db.save_call(self.db, scanner_db.Call(
@@ -484,6 +511,7 @@ class Transcriber:
         self.done.add(key)
         if len(self.pending) > 3:
             log(f"warning: transcription backlog {len(self.pending)} calls (last {dur:.1f}s call took {proc:.1f}s)")
+        return True
 
     def transcribe(self, audio, prompt):
         """Whisper segments for one call. If the GPU fails on it, tries the call on the CPU (unless
@@ -579,7 +607,7 @@ class Transcriber:
                 time.sleep(0.25)
                 continue
             try:
-                if self.process(path) is False:
+                if not self.process(path):
                     if seen_at is None:
                         log(f"warning: skipping {self.rel(path)}: incomplete .wav")
                     else:  # look again shortly; next_call() gives up after PENDING_TIMEOUT

@@ -38,6 +38,7 @@ function el(tag, attrs = {}, ...children) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
     if (k === "class") e.className = v;
+    else if (k === "style") e.style.cssText = v;  // through the CSSOM: the CSP blocks style attributes
     else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
     else if (v !== null && v !== undefined && v !== false) e.setAttribute(k, v);
   }
@@ -71,6 +72,26 @@ function ago(date) {
 function debounce(fn, ms) {
   let timer;
   return (...args) => { clearTimeout(timer); timer = setTimeout(() => fn(...args), ms); };
+}
+
+// localStorage can be disabled (it throws then) or hold anything: settings are only a convenience.
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* not saved */ } },
+};
+
+const isTgid = (x) => Number.isInteger(x) && x > 0;
+
+function cleanFilters(f) {
+  // Filters from storage, with anything of the wrong shape dropped.
+  const strings = (a) => (Array.isArray(a) ? a.filter((x) => typeof x === "string") : []);
+  return {
+    ...emptyFilters(),
+    category: strings(f.category),
+    agency: typeof f.agency === "string" ? f.agency : "",
+    tgid: Array.isArray(f.tgid) ? f.tgid.filter(isTgid) : [],
+    rid: typeof f.rid === "string" ? f.rid : "",
+  };
 }
 
 const ridOf = (f) => (/^\d+$/.test(f.rid.trim()) ? Number(f.rid.trim()) : null);
@@ -154,14 +175,25 @@ class FeedSocket {
       this.send();
     };
     ws.onmessage = (e) => {
-      const m = JSON.parse(e.data);
-      if (m.sub !== this.sub || this.ws !== ws) return;
+      let m;
+      try { m = JSON.parse(e.data); } catch (err) { console.warn("feed: unreadable message", e.data); return; }
+      if (this.ws !== ws) return;
+      if (m.type === "error") {  // carries no `sub`: the server couldn't read a subscribe message
+        console.warn("feed: the server refused a message:", m.detail);
+        return;
+      }
+      if (m.sub !== this.sub) return;
       if (m.type === "transmission") {
         this.cursor = Math.max(this.cursor, m.data.id);
         this.onTransmission(m.data);
-      } else if (m.type === "ready" || m.type === "position") {
+      } else if (m.type === "ready") {
+        // The replay is done up to last_id. Taken as is, not with max(): it is below the cursor when
+        // the database was replaced and its ids went back, and resuming above it would skip new rows.
+        this.cursor = m.last_id;
+        this.onState("open");
+        this.onReady();
+      } else if (m.type === "position") {
         this.cursor = Math.max(this.cursor, m.last_id);
-        if (m.type === "ready") { this.onState("open"); this.onReady(); }
       } else if (m.type === "gap") {
         this.onGap();
       }
@@ -304,8 +336,9 @@ function renderRow(t) {
   }, t.talkgroup);
   const meta = el("span", { class: "meta" },
     t.category ? el("span", { class: `cat cat-${t.category}` }, t.category) : null,
-    t.rid ? el("span", {
-      class: "rid", title: "Show only this radio",
+    t.rid ? el("button", {
+      type: "button", class: "rid", title: "Show only this radio",
+      "aria-label": `RID ${t.rid}: show only this radio`,
       onclick: () => setFilters({ rid: String(t.rid) }),
     }, `RID ${t.rid}`) : null);
   const row = el("li", { class: "tx", "data-id": t.id },
@@ -413,6 +446,8 @@ async function load() {
   state.away = 0;
   listFeed.invalidate();  // what the old filters still deliver mustn't land in the new list
   clearRows();
+  state.more = false;
+  updatePager();  // page 0 now: hide ← Newer, which would go to page -1 while this loads
   setStatus("connecting");
   try {
     const page = await getJSON(`/api/transmissions?${params(state.filters, { limit: PAGE, words: true })}`);
@@ -430,19 +465,22 @@ async function load() {
 
 async function goPage(n) {
   // Page n of history. The feed stays subscribed: new transmissions are counted, not shown.
-  if (n === 0) { load(); window.scrollTo(0, 0); return; }
+  if (n <= 0) { load(); window.scrollTo(0, 0); return; }
+  let cursor = state.cursors[n];
   if (n > state.page) {
     if (!state.rows.length) return;
     const last = state.rows[state.rows.length - 1].t;
-    state.cursors[n] = { ts: last.ts, id: last.id };
+    cursor = { ts: last.ts, id: last.id };
   }
+  if (!cursor) return;
   const seq = ++state.loadSeq;
   $("older").disabled = $("newer").disabled = true;
   try {
     const page = await getJSON(`/api/transmissions?${params(state.filters, {
-      limit: PAGE, words: true, before_time: state.cursors[n].ts, before_id: state.cursors[n].id })}`);
+      limit: PAGE, words: true, before_time: cursor.ts, before_id: cursor.id })}`);
     if (seq !== state.loadSeq) return;
     if (state.page === 0) state.away = 0;
+    state.cursors[n] = cursor;  // only now: a failed fetch leaves everything as it was, to try again
     state.page = n;
     const away = state.away;
     clearRows();
@@ -455,6 +493,13 @@ async function goPage(n) {
     updateBanner();
     setStatus(currentStatus());
     window.scrollTo(0, 0);
+  } catch (e) {
+    // The rows on screen are still page state.page: say so, and leave the buttons to try again.
+    // The next successful load or change of the feed's state puts the status back.
+    if (seq !== state.loadSeq) return;
+    console.warn("page", n + 1, e);
+    setStatus("down");
+    $("page-label").textContent = `Couldn't load page ${n + 1}. Try again.`;
   } finally {
     $("older").disabled = $("newer").disabled = false;
   }
@@ -470,7 +515,7 @@ function setStatus(s) {
   const e = $("status");
   e.className = `status ${s}`;
   e.textContent = labels[s];
-  $("pause").hidden = s === "history";
+  $("pause").hidden = state.page > 0;  // also while "down" after a failed history fetch
 }
 
 let latest = null;
@@ -498,7 +543,7 @@ function readURL() {
   state.filters = {
     category: p.getAll("category"),
     agency: p.get("agency") || "",
-    tgid: p.getAll("tgid").map(Number).filter(Boolean),
+    tgid: p.getAll("tgid").map(Number).filter(isTgid),  // anything else gets a 422 from the API
     q: p.get("q") || "",
     rid: p.get("rid") || "",
   };
@@ -632,7 +677,7 @@ const listenBar = new FilterBar($("listen-filters"), {
   onChange: (changes) => {
     Object.assign(listen.filters, changes);
     listenBar.sync(listen.filters);
-    localStorage.setItem("listenFilters", JSON.stringify(listen.filters));
+    store.set("listenFilters", JSON.stringify(listen.filters));
     if (listen.on) {  // only what matches the new filters, from now on
       listen.queue = [];
       listenFeed.subscribe(listen.filters, null);
@@ -643,8 +688,8 @@ const listenBar = new FilterBar($("listen-filters"), {
 
 function readListenFilters() {
   try {
-    const saved = JSON.parse(localStorage.getItem("listenFilters") || "null");
-    if (saved) listen.filters = { ...emptyFilters(), ...saved, q: "" };
+    const saved = JSON.parse(store.get("listenFilters") || "null");
+    if (saved && typeof saved === "object") listen.filters = cleanFilters(saved);
   } catch (e) { /* start with no filters */ }
 }
 
@@ -673,20 +718,21 @@ window.addEventListener("scroll", () => {
 }, { passive: true });
 
 const conf = $("confidence");
-conf.checked = localStorage.getItem("confidence") !== "0";
+conf.checked = store.get("confidence") !== "0";
 document.body.classList.toggle("show-conf", conf.checked);
 conf.addEventListener("change", () => {
   document.body.classList.toggle("show-conf", conf.checked);
-  localStorage.setItem("confidence", conf.checked ? "1" : "0");
+  store.set("confidence", conf.checked ? "1" : "0");
 });
 
 $("listen-btn").addEventListener("click", () => setListening(!listen.on));
 $("skip").addEventListener("click", () => stopPlaying());
 const volume = $("volume");
-volume.value = player.volume = Number(localStorage.getItem("volume") ?? 1);
+const savedVolume = Number(store.get("volume") ?? 1);  // player.volume throws outside 0..1
+volume.value = player.volume = Number.isFinite(savedVolume) ? Math.min(1, Math.max(0, savedVolume)) : 1;
 volume.addEventListener("input", () => {
   player.volume = Number(volume.value);
-  localStorage.setItem("volume", volume.value);
+  store.set("volume", volume.value);
 });
 
 // The new-transmissions banner sits just below whatever is sticky at the top.
