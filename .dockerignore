@@ -1,7 +1,7 @@
 # The images need only these; everything else (logs/ is gigabytes) stays out of the build context.
 *
-!requirements.txt
-!requirements-api.txt
+!pyproject.toml
+!uv.lock
 !src/tacn_scanner/__init__.py
 !src/tacn_scanner/settings.py
 !src/tacn_scanner/calls.py

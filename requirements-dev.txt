@@ -1,9 +1,0 @@
-# Tests and lint, for the host venv only (./venv/bin/python -m pip install -r requirements-dev.txt); the images
-# don't get these (.dockerignore). The test suite imports the API and the transcriber, so it needs
-# their packages too: requirements-api.txt here, and requirements.txt plus Ubuntu's numpy and scipy
-# from the venv (see README).
--r requirements-api.txt
-pytest==9.2.0
-# Starlette's TestClient (FastAPI's) uses httpx2; huggingface_hub already pulls it into the venv.
-httpx2==2.16.0
-ruff==0.17.7
