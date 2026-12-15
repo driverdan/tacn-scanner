@@ -1,4 +1,4 @@
-"""api.py's HTTP endpoints through FastAPI's TestClient, on a scratch database: filters, pagination,
+"""api/: the HTTP endpoints through FastAPI's TestClient, on a scratch database: filters, pagination,
 input limits, /api/health, the audio endpoint, and the live feed's Python filter agreeing with the SQL one."""
 import datetime as dt
 import os
@@ -9,25 +9,28 @@ from conftest import add_call, add_talkgroups
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-import api
-import scanner_db
+from tacn_scanner.api import routes
+from tacn_scanner.api.app import create_app
+from tacn_scanner.api.feed import Feed
+from tacn_scanner.api.filters import MAX_LIST, MAX_Q, StreamFilters
+from tacn_scanner.api.schemas import audio_url
+from tacn_scanner.db.engine import make_engine
+from tacn_scanner.db.models import Transmission
+from tacn_scanner.settings import DATA_DIR
 
 
 @pytest.fixture
-def api_env(tmp_path, monkeypatch):
-    eng = scanner_db.make_engine(f"sqlite:///{tmp_path}/api.db")
+def api_env(tmp_path):
+    eng = make_engine(f"sqlite:///{tmp_path}/api.db")
     media = tmp_path / "media"
     media.mkdir()
-    monkeypatch.setattr(api, "engine", eng)
-    monkeypatch.setattr(api, "MEDIA_DIR", str(media))
-    monkeypatch.setattr(api, "feed", api.Feed())
     yield eng, media
     eng.dispose()
 
 
 @pytest.fixture
 def client(api_env):
-    return TestClient(api.app)  # no `with`: the lifespan (the feed's polling task) isn't needed here
+    return TestClient(create_app(*api_env))  # no `with`: the lifespan (the feed's polling task) isn't needed here
 
 
 TALKGROUPS = [(1027, "CPD A", "Chattanooga PD", "law"), (1029, "CPD B", "Chattanooga PD", "law"),
@@ -182,9 +185,9 @@ def test_keyset_pagination_on_calls(client, ties):
 
 @pytest.mark.parametrize("query", [
     "limit=0", "limit=1001", "offset=-1", "order=up",
-    "q=" + "x" * (api.MAX_Q + 1),
-    "&".join(["tgid=1"] * (api.MAX_LIST + 1)),
-    "&".join(["category=law"] * (api.MAX_LIST + 1)),
+    "q=" + "x" * (MAX_Q + 1),
+    "&".join(["tgid=1"] * (MAX_LIST + 1)),
+    "&".join(["category=law"] * (MAX_LIST + 1)),
     "before_time=1000", "before_id=5", "before_time=1000&before_id=5&order=asc",
     "tgid=abc", "since=yesterday",
 ])
@@ -194,10 +197,10 @@ def test_bad_parameters_get_422(client, query):
 
 
 def test_limits_at_their_maximum_are_accepted(client, sample):
-    assert client.get("/api/transmissions?limit=1000&q=" + "x" * api.MAX_Q).status_code == 200
-    assert client.get("/api/transmissions?" + "&".join(["tgid=1"] * api.MAX_LIST)).status_code == 200
-    assert client.get("/api/talkgroups?" + "&".join(["agency=x"] * (api.MAX_LIST + 1))).status_code == 422
-    assert client.get("/api/stream?q=" + "x" * (api.MAX_Q + 1)).status_code == 422
+    assert client.get("/api/transmissions?limit=1000&q=" + "x" * MAX_Q).status_code == 200
+    assert client.get("/api/transmissions?" + "&".join(["tgid=1"] * MAX_LIST)).status_code == 200
+    assert client.get("/api/talkgroups?" + "&".join(["agency=x"] * (MAX_LIST + 1))).status_code == 422
+    assert client.get("/api/stream?q=" + "x" * (MAX_Q + 1)).status_code == 422
 
 
 # ---------------------------------------------------------------- health
@@ -211,9 +214,9 @@ def test_health(client, api_env, monkeypatch):
         add_call(eng, 1027, 3.0 + i, [(0.0, 1, "imported")])
     expected = dt.datetime.fromtimestamp(6000.0).astimezone().isoformat(timespec="milliseconds")
     assert client.get("/api/health").json() == {"status": "ok", "latest_transcription": expected}
-    monkeypatch.setattr(api, "HEALTH_SCAN", 3)     # not among the newest 3 calls: null, not a full scan
+    monkeypatch.setattr(routes, "HEALTH_SCAN", 3)     # not among the newest 3 calls: null, not a full scan
     assert client.get("/api/health").json()["latest_transcription"] is None
-    monkeypatch.setattr(api, "HEALTH_SCAN", 4)
+    monkeypatch.setattr(routes, "HEALTH_SCAN", 4)
     assert client.get("/api/health").json()["latest_transcription"] == expected
 
 
@@ -257,6 +260,25 @@ def test_audio_through_a_symlink_in_media_is_served(client, api_env, tmp_path):
     assert client.get(f"/api/calls/{cid}/audio").content == b"RIFF"
 
 
+def test_audio_url_is_the_audio_routes(client):
+    # audio_url() spells the path out: the feed builds items with no app to ask.
+    assert audio_url(7) == client.app.url_path_for("call_audio", call_id=7)
+
+
+def test_create_app_defaults_come_from_the_environment(tmp_path, monkeypatch):
+    # How uvicorn --factory calls it. The other tests pass the engine and the media directory in.
+    monkeypatch.setenv("SCANNER_DB_URL", f"sqlite:///{tmp_path}/env.db")
+    monkeypatch.setenv("SCANNER_MEDIA_DIR", str(tmp_path / "recordings"))
+    app = create_app()
+    assert app.state.engine.url.database == f"{tmp_path}/env.db" and (tmp_path / "env.db").exists()
+    assert app.state.media_dir == str(tmp_path / "recordings")
+    app.state.engine.dispose()
+    monkeypatch.delenv("SCANNER_MEDIA_DIR")
+    app = create_app()
+    assert app.state.media_dir == os.path.join(DATA_DIR, "media")
+    app.state.engine.dispose()
+
+
 # ---------------------------------------------------------------- the web UI
 
 def test_web_ui_is_served_at_the_root(client):
@@ -277,17 +299,17 @@ FILTER_CASES = [
 
 
 @pytest.mark.parametrize("case", FILTER_CASES)
-def test_stream_filters_match_agrees_with_the_list_filters(client, sample, case):
+def test_stream_filters_match_agrees_with_the_list_filters(client, api_env, sample, case):
     query = "&".join(f"{k}={quote(str(v))}" for k, vs in case.items() for v in (vs if isinstance(vs, list) else [vs]))
     listed = {i["id"] for i in client.get(f"/api/transmissions?empty=true&limit=1000&{query}").json()["items"]
               if i["text"]}
-    f = api.StreamFilters(**case)
-    streamed = {t.id for t in api.Feed.fetch(0) if f.match(t)}
+    f = StreamFilters(**case)
+    streamed = {t.id for t in Feed(api_env[0]).fetch(0) if f.match(t)}
     assert streamed == listed
 
 
-def test_list_filters_include_empty_transmissions_only_on_request(client, sample):
-    with Session(api.engine) as s:
-        assert s.get(scanner_db.Transmission, 4).text == ""
+def test_list_filters_include_empty_transmissions_only_on_request(client, api_env, sample):
+    with Session(api_env[0]) as s:
+        assert s.get(Transmission, 4).text == ""
     assert 4 in {i["id"] for i in client.get("/api/transmissions?empty=true").json()["items"]}
-    assert not api.StreamFilters().match(api.Feed.fetch(3, 4)[0])  # the feed never sends empty ones
+    assert not StreamFilters().match(Feed(api_env[0]).fetch(3, 4)[0])  # the feed never sends empty ones

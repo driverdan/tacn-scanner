@@ -28,13 +28,14 @@ services:
     user: "${SCANNER_UID:-1000}:${SCANNER_GID:-1000}"
     env_file: config/scanner.conf
     environment:
+      PYTHONPATH: /app
       SCANNER_CONFIG_DIR: /config
       SCANNER_DATA_DIR: /data
     volumes:
-      - ./render_config.py:/render_config.py:ro
+      - ./src/tacn_scanner:/app/tacn_scanner:ro
       - ./config:/config:ro
       - ./logs/trunk-recorder:/data
-    command: ["python", "/render_config.py"]
+    command: ["python", "-m", "tacn_scanner.recorder.render_config"]
     restart: "no"
     logging: *logging
 
@@ -54,7 +55,9 @@ services:
     logging: *logging
 
   transcriber:
-    build: .
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
     image: scanner-transcriber
     container_name: transcriber
     user: "${SCANNER_UID:-1000}:${SCANNER_GID:-1000}"
@@ -74,6 +77,7 @@ services:
   api:    # also serves the web UI at /
     build:
       context: .
+      dockerfile: docker/Dockerfile
       target: api
     image: scanner-api
     container_name: scanner-api

@@ -2,8 +2,11 @@
 *
 !requirements.txt
 !requirements-api.txt
-!tr_transcriber.py
-!scanner_db.py
-!api.py
-!web/
-!sdrplay-entrypoint.sh
+!src/tacn_scanner/__init__.py
+!src/tacn_scanner/settings.py
+!src/tacn_scanner/calls.py
+!src/tacn_scanner/db/
+!src/tacn_scanner/transcriber/
+!src/tacn_scanner/api/
+!docker/sdrplay-entrypoint.sh
+**/__pycache__/

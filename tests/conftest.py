@@ -1,15 +1,14 @@
 """Shared setup for the test suite.
 
-The environment is set here, at import time, before any test module imports the project: scanner_db,
-api and tr_transcriber read SCANNER_DATA_DIR, SCANNER_CONFIG_DIR, SCANNER_DB_URL and SCANNER_MEDIA_DIR
-when they are imported (api.py even opens its database then), and tr_transcriber's Transcriber imports
+The environment is set here, at import time, before any test module imports the project: settings.py
+reads SCANNER_DATA_DIR and SCANNER_CONFIG_DIR when it is imported, create_app() and make_engine() take their
+defaults from SCANNER_DB_URL and SCANNER_MEDIA_DIR, and the Transcriber imports
 $SCANNER_DATA_DIR/transcripts.jsonl when it starts. Left at their defaults they would point at the
 real logs/trunk-recorder/ (its 750 MB database) and config/. Everything points into a scratch
 directory instead, removed when the session ends; tests that need a database make their own in tmp_path.
 """
 import os
 import shutil
-import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -38,15 +37,15 @@ TALKGROUPS_TSV = """\
 with open(os.path.join(CONFIG_DIR, "talkgroups.tsv"), "w") as _f:
     _f.write(TALKGROUPS_TSV)
 
-if ROOT not in sys.path:
-    sys.path.insert(0, ROOT)
-
 import pytest
 
-import scanner_db
+from tacn_scanner import settings
+from tacn_scanner.db.engine import make_engine
+from tacn_scanner.db.models import Call, Talkgroup, Transmission
+from tacn_scanner.db.store import save_call
 
 # The modules really took the scratch paths (a test that ran with the real ones could write to logs/).
-assert scanner_db.DATA_DIR == DATA_DIR and scanner_db.CONFIG_DIR == CONFIG_DIR, "SCANNER_* not set before import"
+assert settings.DATA_DIR == DATA_DIR and settings.CONFIG_DIR == CONFIG_DIR, "SCANNER_* not set before import"
 
 TESTSET_CALLS = os.path.join(ROOT, "testset", "calls")
 # A real call from the test set: 3.96 s, three transmissions (radios 2010012, 2020790, 2010012).
@@ -64,7 +63,7 @@ def db_url(tmp_path):
 
 @pytest.fixture
 def engine(db_url):
-    eng = scanner_db.make_engine(db_url)
+    eng = make_engine(db_url)
     yield eng
     eng.dispose()
 
@@ -74,7 +73,14 @@ def add_talkgroups(engine, rows):
     from sqlalchemy.orm import Session
     with Session(engine) as s, s.begin():
         for tgid, name, agency, category in rows:
-            s.merge(scanner_db.Talkgroup(tgid=tgid, name=name, agency=agency, category=category))
+            s.merge(Talkgroup(tgid=tgid, name=name, agency=agency, category=category))
+
+
+def count(engine, model):
+    from sqlalchemy import func, select
+    from sqlalchemy.orm import Session
+    with Session(engine) as s:
+        return s.scalar(select(func.count()).select_from(model))
 
 
 _call_seq = [0]
@@ -92,12 +98,12 @@ def add_call(engine, tgid, start, txs, json_path=None, audio_path=None, transcri
     for i, tx in enumerate(txs):
         offset, rid, text = tx[:3]
         words = tx[3] if len(tx) > 3 else [[w, 0.9] for w in text.split()]
-        rows.append(scanner_db.Transmission(idx=i, tgid=tgid, start_time=start + offset, offset=offset, duration=1.0,
+        rows.append(Transmission(idx=i, tgid=tgid, start_time=start + offset, offset=offset, duration=1.0,
                                             rid=rid, freq=851000000, error_count=0, text=text, words=words))
-    call = scanner_db.Call(json_path=json_path, audio_path=audio_path or json_path[:-5] + ".wav", system="tacn",
+    call = Call(json_path=json_path, audio_path=audio_path or json_path[:-5] + ".wav", system="tacn",
                            tgid=tgid, talkgroup_tag=tag, start_time=start, stop_time=start + 5, duration=5.0,
                            freq=851000000, emergency=emergency, text=" ".join(t[2] for t in txs if t[2]),
                            model="large-v3", device="cpu", proc_s=1.0, transcribed_at=transcribed_at, meta=meta)
-    assert scanner_db.save_call(engine, call, rows)
+    assert save_call(engine, call, rows)
     with Session(engine) as s:
-        return s.scalar(select(scanner_db.Call.id).where(scanner_db.Call.json_path == json_path))
+        return s.scalar(select(Call.id).where(Call.json_path == json_path))
