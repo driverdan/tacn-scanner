@@ -15,4 +15,4 @@
 
 - [x] 3.1 Run the script over the remaining scenarios in `specs/live-listening/spec.md` (0.2 s transmission in the middle, 3 s textless transmission in between, row played by hand with and without listening, radio ID filter, next item from another call, skip, stop) and verify each passes with no console errors
 - [x] 3.2 Verify that `uv run pytest` and `uv run ruff check .` pass
-- [ ] 3.3 Rebuild the API with `docker compose up -d --build api` after the user agrees, reload the page, and have the user confirm by ear that calls with several transmissions no longer repeat, also with the tab in the background
+- [x] 3.3 Rebuild the API with `docker compose up -d --build api` after the user agrees, reload the page, and have the user confirm by ear that calls with several transmissions no longer repeat, also with the tab in the background
