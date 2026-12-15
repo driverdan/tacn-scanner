@@ -12,20 +12,28 @@ from sqlalchemy.orm import Session
 from starlette.requests import Request
 from starlette.websockets import WebSocketDisconnect
 
-import api
-import scanner_db
+from tacn_scanner.api import feed as feed_module
+from tacn_scanner.api.app import create_app
+from tacn_scanner.api.feed import follow
+from tacn_scanner.api.filters import MAX_LIST, MAX_NAME, MAX_Q, StreamFilters
+from tacn_scanner.api.live import stream
+from tacn_scanner.db.engine import make_engine
+from tacn_scanner.db.models import Call
 
 TALKGROUPS = [(1027, "CPD A", "Chattanooga PD", "law"), (1061, "CFD", "Chattanooga Fire", "fire")]
 
 
 @pytest.fixture
-def eng(tmp_path, monkeypatch):
-    e = scanner_db.make_engine(f"sqlite:///{tmp_path}/feed.db")
-    monkeypatch.setattr(api, "engine", e)
-    monkeypatch.setattr(api, "feed", api.Feed())
+def eng(tmp_path):
+    e = make_engine(f"sqlite:///{tmp_path}/feed.db")
     add_talkgroups(e, TALKGROUPS)
     yield e
     e.dispose()
+
+
+@pytest.fixture
+def app(eng):
+    return create_app(eng)
 
 
 def law(e, n, start=1000.0):
@@ -52,149 +60,149 @@ async def until_ready(agen):
 
 
 def everything():
-    return api.StreamFilters()
+    return StreamFilters()
 
 
 # ---------------------------------------------------------------- follow()
 
-def test_follow_without_after_is_ready_at_the_feeds_position(eng):
+def test_follow_without_after_is_ready_at_the_feeds_position(eng, app):
     law(eng, 3)
 
     async def go():
-        await api.feed.step()
-        agen = api.follow(everything())
+        await app.state.feed.step()
+        agen = follow(app.state.feed, everything())
         assert await until_ready(agen) == [("ready", 3)]
-        assert len(api.feed.subscribers) == 1
+        assert len(app.state.feed.subscribers) == 1
         await agen.aclose()
-        assert api.feed.subscribers == set()
+        assert app.state.feed.subscribers == set()
     run(go())
 
 
-def test_follow_replays_matching_transmissions_after_after(eng):
+def test_follow_replays_matching_transmissions_after_after(eng, app):
     law(eng, 3)
     fire(eng)
     law(eng, 2, start=3000.0)
 
     async def go():
-        await api.feed.step()
-        agen = api.follow(api.StreamFilters(category=["law"]), after=2)
+        await app.state.feed.step()
+        agen = follow(app.state.feed, StreamFilters(category=["law"]), after=2)
         assert await until_ready(agen) == [("transmission", 3), ("transmission", 5), ("transmission", 6), ("ready", 6)]
         await agen.aclose()
     run(go())
 
 
-def test_follow_then_passes_new_transmissions_only(eng, monkeypatch):
-    monkeypatch.setattr(api, "KEEPALIVE_S", 0.01)
+def test_follow_then_passes_new_transmissions_only(eng, app, monkeypatch):
+    monkeypatch.setattr(feed_module, "KEEPALIVE_S", 0.01)
     law(eng, 2)
 
     async def go():
-        await api.feed.step()
-        agen = api.follow(api.StreamFilters(category=["law"]))
+        await app.state.feed.step()
+        agen = follow(app.state.feed, StreamFilters(category=["law"]))
         await until_ready(agen)
         fire(eng)
         law(eng, 1, start=5000.0)
-        await api.feed.step()
+        await app.state.feed.step()
         kind, t = await agen.__anext__()
         assert (kind, t.id, t.text) == ("transmission", 4, "law 0")
         fire(eng, start=6000.0)
-        await api.feed.step()
+        await app.state.feed.step()
         # Nothing matching arrives: a keepalive with the highest id looked at, so a resume skips it.
         assert await agen.__anext__() == ("position", 5)
         await agen.aclose()
     run(go())
 
 
-def test_follow_gap_when_after_is_too_far_back(eng, monkeypatch):
-    monkeypatch.setattr(api, "CATCHUP_MAX", 2)
+def test_follow_gap_when_after_is_too_far_back(eng, app, monkeypatch):
+    monkeypatch.setattr(feed_module, "CATCHUP_MAX", 2)
     law(eng, 5)
 
     async def go():
-        await api.feed.step()
-        agen = api.follow(everything(), after=0)
+        await app.state.feed.step()
+        agen = follow(app.state.feed, everything(), after=0)
         assert await until_ready(agen) == [("gap", None), ("transmission", 4), ("transmission", 5), ("ready", 5)]
         await agen.aclose()
     run(go())
 
 
-def test_follow_after_above_the_feeds_position_but_in_the_database(eng):
+def test_follow_after_above_the_feeds_position_but_in_the_database(eng, app):
     # The client read last_id from /api/transmissions after rows the feed hasn't polled yet: it has
     # those rows, so only what follows is passed on, and there is no gap.
     law(eng, 3)
 
     async def go():
-        await api.feed.step()
+        await app.state.feed.step()
         law(eng, 2, start=2000.0)                  # ids 4, 5: in the database, not yet polled
-        agen = api.follow(everything(), after=5)
+        agen = follow(app.state.feed, everything(), after=5)
         assert await until_ready(agen) == [("ready", 5)]
         law(eng, 1, start=3000.0)                  # id 6
-        await api.feed.step()                      # offers 4, 5 and 6
+        await app.state.feed.step()                      # offers 4, 5 and 6
         kind, t = await agen.__anext__()
         assert (kind, t.id) == ("transmission", 6)
         await agen.aclose()
     run(go())
 
 
-def test_follow_after_above_everything_in_the_database_is_a_replaced_database(eng):
+def test_follow_after_above_everything_in_the_database_is_a_replaced_database(eng, app):
     law(eng, 3)
 
     async def go():
-        await api.feed.step()
-        agen = api.follow(everything(), after=100)
+        await app.state.feed.step()
+        agen = follow(app.state.feed, everything(), after=100)
         # gap, and a ready *below* after: the client must resume from it as is.
         assert await until_ready(agen) == [("gap", None), ("ready", 3)]
         await agen.aclose()
     run(go())
 
 
-def test_feed_step_ends_streams_when_ids_go_back(eng):
+def test_feed_step_ends_streams_when_ids_go_back(eng, app):
     law(eng, 6)
 
     async def go():
-        await api.feed.step()
-        agen = api.follow(everything())
+        await app.state.feed.step()
+        agen = follow(app.state.feed, everything())
         await until_ready(agen)
         with Session(eng) as s, s.begin():         # the database replaced by an older copy
-            s.execute(delete(scanner_db.Call).where(scanner_db.Call.id > 2))
+            s.execute(delete(Call).where(Call.id > 2))
             s.execute(text("UPDATE sqlite_sequence SET seq = 2"))
         law(eng, 1, start=9000.0)                  # id 3 again
-        await api.feed.step()                      # without recheck: nothing noticed
-        assert api.feed.last_id == 6
-        await api.feed.step(recheck=True)
-        assert api.feed.last_id == 3
+        await app.state.feed.step()                      # without recheck: nothing noticed
+        assert app.state.feed.last_id == 6
+        await app.state.feed.step(recheck=True)
+        assert app.state.feed.last_id == 3
         with pytest.raises(StopAsyncIteration):
             await agen.__anext__()
-        assert api.feed.subscribers == set()
+        assert app.state.feed.subscribers == set()
         # The client resumes from the last id it had: gap (reload), and the new top to go on from.
-        again = api.follow(everything(), after=6)
+        again = follow(app.state.feed, everything(), after=6)
         assert await until_ready(again) == [("gap", None), ("ready", 3)]
         law(eng, 1, start=9500.0)
-        await api.feed.step(recheck=True)
+        await app.state.feed.step(recheck=True)
         kind, t = await again.__anext__()
         assert (kind, t.id) == ("transmission", 4)
         await again.aclose()
     run(go())
 
 
-def test_follow_ends_when_its_queue_overflows(eng, monkeypatch):
-    monkeypatch.setattr(api, "QUEUE_MAX", 2)
+def test_follow_ends_when_its_queue_overflows(eng, app, monkeypatch):
+    monkeypatch.setattr(feed_module, "QUEUE_MAX", 2)
     law(eng, 1)
 
     async def go():
-        await api.feed.step()
-        agen = api.follow(everything())
+        await app.state.feed.step()
+        agen = follow(app.state.feed, everything())
         await until_ready(agen)
         law(eng, 3, start=2000.0)
-        await api.feed.step()
+        await app.state.feed.step()
         with pytest.raises(StopAsyncIteration):
             await agen.__anext__()
-        assert api.feed.subscribers == set()
+        assert app.state.feed.subscribers == set()
     run(go())
 
 
-def test_feed_step_fetches_in_batches(eng, monkeypatch):
-    real = api.Feed.fetch
-    monkeypatch.setattr(api, "FETCH_ROWS", 2)
-    monkeypatch.setattr(api.Feed, "fetch", staticmethod(lambda after, upto=None: real(after, upto, limit=2)))
+def test_feed_step_fetches_in_batches(eng, app, monkeypatch):
+    real = app.state.feed.fetch
+    monkeypatch.setattr(feed_module, "FETCH_ROWS", 2)
+    monkeypatch.setattr(app.state.feed, "fetch", lambda after, upto=None: real(after, upto, limit=2))
     law(eng, 5)
     seen = []
 
@@ -202,14 +210,14 @@ def test_feed_step_fetches_in_batches(eng, monkeypatch):
         def offer(self, rows):
             seen.append([t.id for t in rows])
 
-    api.feed.subscribers.add(Sub())
-    run(api.feed.step())
-    assert api.feed.last_id == 5
+    app.state.feed.subscribers.add(Sub())
+    run(app.state.feed.step())
+    assert app.state.feed.last_id == 5
     assert seen == [[1, 2], [3, 4], [5]]
 
 
-def test_feed_run_survives_errors_and_is_cancelled_cleanly(eng, monkeypatch):
-    monkeypatch.setattr(api, "POLL_S", 0)
+def test_feed_run_survives_errors_and_is_cancelled_cleanly(eng, app, monkeypatch):
+    monkeypatch.setattr(feed_module, "POLL_S", 0)
     calls = []
 
     async def flaky(recheck=False):
@@ -219,16 +227,16 @@ def test_feed_run_survives_errors_and_is_cancelled_cleanly(eng, monkeypatch):
         if len(calls) == 3:
             raise asyncio.CancelledError
 
-    monkeypatch.setattr(api.feed, "step", flaky)
+    monkeypatch.setattr(app.state.feed, "step", flaky)
     with pytest.raises(asyncio.CancelledError):
-        run(api.feed.run())
+        run(app.state.feed.run())
     assert len(calls) == 3
 
 
 # ---------------------------------------------------------------- /api/stream (SSE)
 
-def request(headers=()):
-    return Request({"type": "http", "method": "GET", "path": "/api/stream", "query_string": b"",
+def request(app, headers=()):
+    return Request({"app": app, "type": "http", "method": "GET", "path": "/api/stream", "query_string": b"",
                     "headers": [(k.lower().encode(), v.encode()) for k, v in headers]})
 
 
@@ -240,12 +248,12 @@ async def events(resp, n):
     return out
 
 
-def test_sse_replays_after_last_event_id(eng):
+def test_sse_replays_after_last_event_id(eng, app):
     law(eng, 3)
 
     async def go():
-        await api.feed.step()
-        resp = await api.stream(request([("Last-Event-ID", "1")]), everything(), after=None)
+        await app.state.feed.step()
+        resp = await stream(request(app, [("Last-Event-ID", "1")]), everything(), after=None)
         assert resp.media_type == "text/event-stream"
         out = await events(resp, 4)
         assert out[0] == "retry: 3000\n\n"
@@ -255,14 +263,14 @@ def test_sse_replays_after_last_event_id(eng):
     run(go())
 
 
-def test_sse_gap_and_keepalive(eng, monkeypatch):
-    monkeypatch.setattr(api, "CATCHUP_MAX", 1)
-    monkeypatch.setattr(api, "KEEPALIVE_S", 0.01)
+def test_sse_gap_and_keepalive(eng, app, monkeypatch):
+    monkeypatch.setattr(feed_module, "CATCHUP_MAX", 1)
+    monkeypatch.setattr(feed_module, "KEEPALIVE_S", 0.01)
     law(eng, 3)
 
     async def go():
-        await api.feed.step()
-        resp = await api.stream(request(), everything(), after=0)
+        await app.state.feed.step()
+        resp = await stream(request(app), everything(), after=0)
         out = await events(resp, 5)
         assert out[1] == "event: gap\ndata: {}\n\n"
         assert out[2].startswith("id: 3\nevent: transmission")
@@ -274,12 +282,12 @@ def test_sse_gap_and_keepalive(eng, monkeypatch):
 # ---------------------------------------------------------------- /api/ws
 
 @pytest.fixture
-def live(eng, monkeypatch):
+def live(eng, app, monkeypatch):
     """start() gives a TestClient with the app's lifespan running (the feed polls every 10 ms). Called
     after a test's first rows are in, so that the feed starts with them, as the API does on startup."""
-    monkeypatch.setattr(api, "POLL_S", 0.01)
+    monkeypatch.setattr(feed_module, "POLL_S", 0.01)
     with contextlib.ExitStack() as stack:
-        yield lambda: stack.enter_context(TestClient(api.app))
+        yield lambda: stack.enter_context(TestClient(app))
 
 
 def receive_until(ws, pred, limit=50):
@@ -327,9 +335,9 @@ def test_ws_resubscribe_replaces_the_subscription(eng, live):
 def test_ws_bad_messages_get_an_error_and_the_socket_carries_on(eng, live):
     with live().websocket_connect("/api/ws") as ws:
         for bad in ["not json", json.dumps({"type": "unsubscribe"}),
-                    json.dumps({"type": "subscribe", "q": "x" * (api.MAX_Q + 1)}),
-                    json.dumps({"type": "subscribe", "category": ["x" * (api.MAX_NAME + 1)]}),
-                    json.dumps({"type": "subscribe", "tgid": list(range(api.MAX_LIST + 1))}),
+                    json.dumps({"type": "subscribe", "q": "x" * (MAX_Q + 1)}),
+                    json.dumps({"type": "subscribe", "category": ["x" * (MAX_NAME + 1)]}),
+                    json.dumps({"type": "subscribe", "tgid": list(range(MAX_LIST + 1))}),
                     json.dumps({"type": "subscribe", "tgid": ["abc"]})]:
             ws.send_text(bad)
             m = ws.receive_json()
@@ -339,7 +347,7 @@ def test_ws_bad_messages_get_an_error_and_the_socket_carries_on(eng, live):
 
 
 def test_ws_gap(eng, live, monkeypatch):
-    monkeypatch.setattr(api, "CATCHUP_MAX", 1)
+    monkeypatch.setattr(feed_module, "CATCHUP_MAX", 1)
     law(eng, 3)
     with live().websocket_connect("/api/ws") as ws:
         ws.send_json({"type": "subscribe", "id": 1, "after": 0})
@@ -358,13 +366,13 @@ def test_ws_foreign_origin_is_refused(eng, live):
 
 
 def test_ws_follows_a_replaced_database(eng, live, monkeypatch):
-    monkeypatch.setattr(api, "RECHECK_S", 0)       # check for ids going back on every poll
+    monkeypatch.setattr(feed_module, "RECHECK_S", 0)       # check for ids going back on every poll
     law(eng, 5)
     with live().websocket_connect("/api/ws") as ws:
         ws.send_json({"type": "subscribe", "id": 1})
         assert ws.receive_json() == {"type": "ready", "sub": 1, "last_id": 5}
         with Session(eng) as s, s.begin():
-            s.execute(delete(scanner_db.Call).where(scanner_db.Call.id > 2))
+            s.execute(delete(Call).where(Call.id > 2))
             s.execute(text("UPDATE sqlite_sequence SET seq = 2"))
         law(eng, 1, start=9000.0)                  # id 3
         msgs = receive_until(ws, lambda m: m["type"] == "ready")

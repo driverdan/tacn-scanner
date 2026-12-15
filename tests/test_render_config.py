@@ -8,7 +8,7 @@ import shutil
 import pytest
 from conftest import ROOT
 
-import render_config as rc
+from tacn_scanner.recorder import render_config as rc
 
 
 @pytest.fixture

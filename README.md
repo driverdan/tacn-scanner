@@ -16,13 +16,13 @@ trunk-recorder  (container, robotastic/trunk-recorder:5.2.1, plus the SDRplay dr
   • one WAV + one JSON per call → logs/trunk-recorder/media/
         │  files (the same directory, or over NFS from the SDR machine)
         ▼
-transcriber  (container, built from the Dockerfile: tr_transcriber.py)
+transcriber  (container, built from docker/Dockerfile: src/tacn_scanner/transcriber/)
   • watches media/ for finished calls
   • faster-whisper large-v3 (on the CPU, or an AMD GPU), one pass per call, split back per transmission
   • → logs/trunk-recorder/scanner.db (SQLite) + its log
         │
         ▼
-api  (container, api.py: FastAPI)
+api  (container, src/tacn_scanner/api/: FastAPI)
   • web UI with live updates at http://127.0.0.1:8001
   • transcripts by talkgroup, agency, category, radio ID, text and time; each call's audio (docs at /docs)
 ```
@@ -41,7 +41,7 @@ Each call is transcribed in one pass with word timestamps, then split back into 
 - **A machine for trunk-recorder**, next to the SDR. A Raspberry Pi 4 (2 GB) runs it with the RSP1B at 6 MS/s, but uses about 175% of its 400% CPU doing so and is close to its limit (see [SDRplay RSP1B](#sdrplay-rsp1b)). The trunk-recorder and SDRplay images build for arm64 and amd64.
 - **A machine for the transcriber** with a reasonably fast CPU. Whisper large-v3 takes about 3–4 s per call on the CPU, however short the call is, and needs a few GB of RAM. It can run on an AMD GPU instead (see [GPU](#gpu)), and uses the CPU whenever there is no GPU it can use. This can be the same machine as trunk-recorder if that one is fast enough; a Pi isn't.
 - **Docker with Compose v2** on both (`docker compose version` must work; the old `docker-compose` 1.x doesn't work with current Docker). Your user must be in the `docker` group.
-- For `testset.py` only: Python 3 with a venv (see [Measuring transcription accuracy](#measuring-transcription-accuracy)), and for `testset.py label` an audio player (`paplay`, `pw-play`, `aplay` or `ffplay`).
+- To measure transcription accuracy only: Python 3.12 with a venv (see [Measuring transcription accuracy](#measuring-transcription-accuracy)), and for labelling clips an audio player (`paplay`, `pw-play`, `aplay` or `ffplay`).
 
 ## Setup
 
@@ -162,7 +162,7 @@ Most queries take tens of milliseconds on 400,000 transmissions; `q` reads every
 
 Before the database, the transcriber wrote `transcripts.jsonl` and `transcripts.txt`. When it starts, it imports `logs/trunk-recorder/transcripts.jsonl` before anything else, so that `--backfill` doesn't transcribe every recorded call again. If the import is stopped or fails partway, the next start carries on where it left off; once it has finished, it writes `transcripts.jsonl.imported` and doesn't import again. It reads each call's JSON from `media/` where it is still there; otherwise the call's start comes from its file name and each transmission's offset from the old whole-second times, which are up to a second early. The import of 185,000 calls takes about a minute without the call JSONs and longer over NFS with them. Its progress is in `docker compose logs transcriber`.
 
-To run the import by hand instead (it skips calls already in the database): `docker compose run --rm --entrypoint python transcriber /app/scanner_db.py import-jsonl`.
+To run the import by hand instead (it skips calls already in the database): `docker compose run --rm --entrypoint python transcriber -m tacn_scanner.db import-jsonl`.
 
 ## Configuration
 
@@ -175,12 +175,12 @@ To run the import by hand instead (it skips calls already in the database): `doc
 | `config/prompts.json` | Optional per-talkgroup Whisper prompts (`{"default": "...", "groups": [{"name": ..., "tgids": [...], "prompt": "..."}]}`). Not present by default: per-agency prompts tested worse than the built-in one. |
 | `compose.yaml` | The containers, and the NFS volume the transcriber and API read calls from (see [Two machines](#two-machines)). `TR_IMAGE` (environment or `.env`) picks another trunk-recorder image; `API_ADDR` and `API_PORT` where the API listens. |
 | `compose.usb.yaml` | Adds USB passthrough to trunk-recorder, for [USB dongles](#usb-dongles). |
-| `compose.sdrplay.yaml` | Builds and runs trunk-recorder with SDRplay support (`Dockerfile.sdrplay`), for an [SDRplay RSP1B](#sdrplay-rsp1b). |
+| `compose.sdrplay.yaml` | Builds and runs trunk-recorder with SDRplay support (`docker/Dockerfile.sdrplay`), for an [SDRplay RSP1B](#sdrplay-rsp1b). |
 | `compose.rocm.yaml` | Builds and runs the transcriber with AMD GPU support, for Whisper on the [GPU](#gpu). |
 
 **To record more or fewer talkgroups**, edit `config/whitelist.tsv`, name any new ones in `config/talkgroups.tsv` (with their agency and category), and run `docker compose restart trunk-recorder`.
 
-**SDR windows.** An SDRplay RSP has one source centered on 856.4125 MHz that takes in the whole site, with 10 recorders (`SDRPLAY_RECORDERS` in `render_config.py`; the most seen in use at once so far is 8). With RTL-SDRs, the first SDR (`SDR_*`, port 1234) is centered on 855.3125 MHz and covers 854.3875–856.2375, including the primary control channel. The second (`SDR2_*`, port 1235) is centered on 857.6 MHz and covers 856.7625–858.4375. trunk-recorder records only channels inside these windows. Each source's `digitalRecorders` is how many calls it can record at once: 4 and 6, 10 in total, for windows that hold 7 and 9 site channels. A call that starts while every recorder on its source is busy is not recorded.
+**SDR windows.** An SDRplay RSP has one source centered on 856.4125 MHz that takes in the whole site, with 10 recorders (`SDRPLAY_RECORDERS` in `src/tacn_scanner/recorder/render_config.py`; the most seen in use at once so far is 8). With RTL-SDRs, the first SDR (`SDR_*`, port 1234) is centered on 855.3125 MHz and covers 854.3875–856.2375, including the primary control channel. The second (`SDR2_*`, port 1235) is centered on 857.6 MHz and covers 856.7625–858.4375. trunk-recorder records only channels inside these windows. Each source's `digitalRecorders` is how many calls it can record at once: 4 and 6, 10 in total, for windows that hold 7 and 9 site channels. A call that starts while every recorder on its source is busy is not recorded.
 
 ### USB dongles
 
@@ -307,18 +307,21 @@ For any SDR:
 
 ## Measuring transcription accuracy
 
-`testset.py` builds a hand-labelled test set and measures Whisper's word error rate (WER) on it. It runs on the host from a venv with the same packages as the transcriber image. That includes Ubuntu 24.04's own numpy and scipy (`sudo apt install python3-numpy python3-scipy`), which the venv picks up through `--system-site-packages`; other builds of numpy give measurably different transcripts:
+`tacn_scanner.evaluation` builds a hand-labelled test set and measures Whisper's word error rate (WER) on it. It runs on the host from a venv with the same packages as the transcriber image. That includes Ubuntu 24.04's own numpy and scipy (`sudo apt install python3-numpy python3-scipy`), which the venv picks up through `--system-site-packages`; other builds of numpy give measurably different transcripts:
 
 ```bash
 python3 -m venv --system-site-packages venv
-./venv/bin/pip install -r requirements.txt 'brotli>=1.2'
+./venv/bin/python -m pip install -r requirements.txt 'brotli>=1.2'
+./venv/bin/python -m pip install --no-deps -e .    # this project's own package
 
-./venv/bin/python testset.py label --add 50    # sample 50 transmissions from the database, play each and type the correct text
-./venv/bin/python testset.py score --drafts    # WER of the live transcripts (no Whisper run)
-./venv/bin/python testset.py score             # re-transcribe the labelled clips with current settings
-./venv/bin/python testset.py score --set vad_filter=False --name no-vad   # try a faster-whisper option
-./venv/bin/python testset.py compare           # every saved run side by side, against the current labels
+./venv/bin/python -m tacn_scanner.evaluation label --add 50    # sample 50 transmissions from the database, play each and type the correct text
+./venv/bin/python -m tacn_scanner.evaluation score --drafts    # WER of the live transcripts (no Whisper run)
+./venv/bin/python -m tacn_scanner.evaluation score             # re-transcribe the labelled clips with current settings
+./venv/bin/python -m tacn_scanner.evaluation score --set vad_filter=False --name no-vad   # try a faster-whisper option
+./venv/bin/python -m tacn_scanner.evaluation compare           # every saved run side by side, against the current labels
 ```
+
+The last install records where the checkout is, so repeat it if you move the directory. (A moved venv's own scripts, such as `venv/bin/pip`, stop working too; the `./venv/bin/python -m …` form always does.)
 
 `brotli>=1.2` matters on systems whose packaged brotli is 1.1: the old version crashes Hugging Face model downloads with `process() takes no keyword arguments`.
 
@@ -347,12 +350,24 @@ CrisperWhisper was also tried and was worse on radio numbers and unit IDs. large
 The code has a test suite and a lint configuration; neither needs Docker, the SDRs or the Whisper model. With the venv from [Measuring transcription accuracy](#measuring-transcription-accuracy):
 
 ```bash
-./venv/bin/pip install -r requirements-dev.txt   # pytest and ruff
+./venv/bin/python -m pip install -r requirements-dev.txt   # pytest and ruff
 ./venv/bin/python -m pytest                       # a few seconds
 ./venv/bin/ruff check .
 ```
 
-The tests don't measure transcription accuracy; `testset.py` does. `AGENTS.md` has the details for changing the code.
+The tests don't measure transcription accuracy; `tacn_scanner.evaluation` does. The code is the `tacn_scanner` package:
+
+| Path | What |
+|---|---|
+| `src/tacn_scanner/transcriber/` | The `transcriber` service: finds new calls, runs Whisper, stores the transcripts |
+| `src/tacn_scanner/api/` | The `api` service and the web UI (`static/`) |
+| `src/tacn_scanner/db/` | The database both of them use |
+| `src/tacn_scanner/recorder/` | Renders trunk-recorder's configuration |
+| `src/tacn_scanner/evaluation/` | The test set tool |
+| `tests/` | The test suite |
+| `docker/` | The images |
+
+Each command is run as a module and has `--help`, e.g. `./venv/bin/python -m tacn_scanner.transcriber --help`. `AGENTS.md` has the details for changing the code.
 
 ## Radio system
 

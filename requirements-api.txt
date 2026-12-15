@@ -1,5 +1,5 @@
-# The API's pip packages (api.py, scanner_db.py), pinned. The transcriber image installs these too,
-# through requirements.txt, because it writes the database with scanner_db.py.
+# The API's pip packages (tacn_scanner.api, tacn_scanner.db), pinned. The transcriber image installs these too,
+# through requirements.txt, because it writes the database with tacn_scanner.db.
 fastapi==0.167.0
 starlette==1.10.0
 pydantic==2.14.4

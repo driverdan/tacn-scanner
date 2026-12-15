@@ -1,4 +1,4 @@
-# Tests and lint, for the host venv only (./venv/bin/pip install -r requirements-dev.txt); the images
+# Tests and lint, for the host venv only (./venv/bin/python -m pip install -r requirements-dev.txt); the images
 # don't get these (.dockerignore). The test suite imports the API and the transcriber, so it needs
 # their packages too: requirements-api.txt here, and requirements.txt plus Ubuntu's numpy and scipy
 # from the venv (see README).

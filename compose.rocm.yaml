@@ -1,4 +1,4 @@
-# Runs Whisper on an AMD GPU (ROCm). Builds the transcriber image's `rocm` stage (see Dockerfile:
+# Runs Whisper on an AMD GPU (ROCm). Builds the transcriber image's `rocm` stage (see docker/Dockerfile:
 # about 6 GB more than the CPU image) and gives the container the GPU. Without a usable GPU the
 # transcriber still starts and uses the CPU. Use it together with compose.yaml:
 #
@@ -12,6 +12,7 @@ services:
   transcriber:
     build:
       context: .
+      dockerfile: docker/Dockerfile
       target: rocm
     image: scanner-transcriber-rocm
     devices:
