@@ -579,12 +579,16 @@ function stopPlaying(replaced = false) {
   if (!replaced && p.done) p.done();
 }
 
-function play(t, { live = false, done = null } = {}) {
-  stopPlaying(true);
-  playing = { t, endAt: t.offset + (t.duration || 5) + 0.3, live, done };
+function setPlaying(t, live, done) {
+  playing = { t, endAt: t.offset + (t.duration ?? 5), live, done };
   const r = rowEl(t);
   if (r) r.classList.add("playing");
   updateNow();
+}
+
+function play(t, { live = false, done = null } = {}) {
+  stopPlaying(true);
+  setPlaying(t, live, done);
   const start = () => {
     if (!playing || playing.t !== t) return;
     player.currentTime = t.offset;
@@ -600,14 +604,37 @@ function play(t, { live = false, done = null } = {}) {
 
 function togglePlay(t) {
   // A row's play button. While listening live, the queue carries on once it ends.
-  if (playing && playing.t.id === t.id) stopPlaying();
-  else play(t, { done: playNext });
+  if (playing && playing.t.id === t.id) { stopPlaying(); return; }
+  listen.queue = listen.queue.filter((x) => x.id !== t.id);  // or it would play again from the queue
+  play(t, { done: playNext });
+}
+
+function continueInCall() {
+  // Move on to the next queued transmission without touching the player, if the recording runs on into
+  // it. Stopping and seeking to it would repeat audio: timeupdate comes up to about 250 ms late.
+  const next = listen.queue[0];
+  if (!playing || !listen.on || !next || next.call_id !== playing.t.call_id) return false;
+  // Not only the direct neighbour: the feed leaves out transmissions without text, however short.
+  const follows = next.index === playing.t.index + 1
+    || (next.index > playing.t.index && player.currentTime >= next.offset);
+  if (!follows) return false;
+  listen.queue.shift();
+  const r = rowEl(playing.t);
+  if (r) r.classList.remove("playing");
+  setPlaying(next, true, liveDone);
+  return true;
 }
 
 player.addEventListener("timeupdate", () => {
-  if (playing && player.currentTime >= playing.endAt) stopPlaying();
+  while (playing && player.currentTime >= playing.endAt) {  // a short one can be over already: loop
+    if (!continueInCall()) { stopPlaying(); return; }
+  }
 });
-player.addEventListener("ended", () => stopPlaying());
+player.addEventListener("ended", () => {
+  if (!player.ended) return;  // left over from before a seek: timeupdate had already stopped that one
+  while (continueInCall());   // the file is over, so the rest of the call has been heard
+  stopPlaying();
+});
 player.addEventListener("error", () => stopPlaying());
 
 // ---------------------------------------------------------------- listen live
@@ -628,9 +655,11 @@ const listenFeed = new FeedSocket({
 function playNext() {
   if (playing || !listen.on) { updateNow(); return; }
   const t = listen.queue.shift();
-  if (t) play(t, { live: true, done: () => setTimeout(playNext, 150) });
+  if (t) play(t, { live: true, done: liveDone });
   else updateNow();
 }
+
+function liveDone() { setTimeout(playNext, 150); }
 
 function setListening(on) {
   listen.on = on;
