@@ -41,7 +41,7 @@ Each call is transcribed in one pass with word timestamps, then split back into 
 - **A machine for trunk-recorder**, next to the SDR. A Raspberry Pi 4 (2 GB) runs it with the RSP1B at 6 MS/s, but uses about 175% of its 400% CPU doing so and is close to its limit (see [SDRplay RSP1B](#sdrplay-rsp1b)). The trunk-recorder and SDRplay images build for arm64 and amd64.
 - **A machine for the transcriber** with a reasonably fast CPU. Whisper large-v3 takes about 3–4 s per call on the CPU, however short the call is, and needs a few GB of RAM. It can run on an AMD GPU instead (see [GPU](#gpu)), and uses the CPU whenever there is no GPU it can use. This can be the same machine as trunk-recorder if that one is fast enough; a Pi isn't.
 - **Docker with Compose v2** on both (`docker compose version` must work; the old `docker-compose` 1.x doesn't work with current Docker). Your user must be in the `docker` group.
-- To measure transcription accuracy only: Python 3.12 with a venv (see [Measuring transcription accuracy](#measuring-transcription-accuracy)), and for labelling clips an audio player (`paplay`, `pw-play`, `aplay` or `ffplay`).
+- To measure transcription accuracy only: [uv](https://docs.astral.sh/uv/) and Ubuntu 24.04's Python 3.12 (see [Measuring transcription accuracy](#measuring-transcription-accuracy)), and for labelling clips an audio player (`paplay`, `pw-play`, `aplay` or `ffplay`).
 
 ## Setup
 
@@ -115,7 +115,7 @@ Encrypted calls are not recorded or transcribed.
 
 Times are Unix seconds. A call with no speech is stored too, with empty text, so that it isn't transcribed again.
 
-To query it directly: `sqlite3 logs/trunk-recorder/scanner.db`. To use another database (e.g. PostgreSQL), set `SCANNER_DB_URL` to an SQLAlchemy URL in `config/scanner.conf`; this needs its Python driver added to `requirements-api.txt`, and only SQLite has been tested.
+To query it directly: `sqlite3 logs/trunk-recorder/scanner.db`. To use another database (e.g. PostgreSQL), set `SCANNER_DB_URL` to an SQLAlchemy URL in `config/scanner.conf`; this needs its Python driver added to the `api` group in `pyproject.toml` (`uv add --group api …`), and only SQLite has been tested.
 
 ### Web UI
 
@@ -307,23 +307,22 @@ For any SDR:
 
 ## Measuring transcription accuracy
 
-`tacn_scanner.evaluation` builds a hand-labelled test set and measures Whisper's word error rate (WER) on it. It runs on the host from a venv with the same packages as the transcriber image. That includes Ubuntu 24.04's own numpy and scipy (`sudo apt install python3-numpy python3-scipy`), which the venv picks up through `--system-site-packages`; other builds of numpy give measurably different transcripts:
+`tacn_scanner.evaluation` builds a hand-labelled test set and measures Whisper's word error rate (WER) on it. It runs on the host from a virtual environment with the same packages as the transcriber image. That includes Ubuntu 24.04's own numpy and scipy (`sudo apt install python3-numpy python3-scipy`), which the environment picks up through `--system-site-packages`; other builds of numpy give measurably different transcripts:
 
 ```bash
-python3 -m venv --system-site-packages venv
-./venv/bin/python -m pip install -r requirements.txt 'brotli>=1.2'
-./venv/bin/python -m pip install --no-deps -e .    # this project's own package
+uv venv --system-site-packages    # once; creates .venv/
+uv sync                           # the packages in uv.lock, and this project's own
 
-./venv/bin/python -m tacn_scanner.evaluation label --add 50    # sample 50 transmissions from the database, play each and type the correct text
-./venv/bin/python -m tacn_scanner.evaluation score --drafts    # WER of the live transcripts (no Whisper run)
-./venv/bin/python -m tacn_scanner.evaluation score             # re-transcribe the labelled clips with current settings
-./venv/bin/python -m tacn_scanner.evaluation score --set vad_filter=False --name no-vad   # try a faster-whisper option
-./venv/bin/python -m tacn_scanner.evaluation compare           # every saved run side by side, against the current labels
+uv run python -m tacn_scanner.evaluation label --add 50    # sample 50 transmissions from the database, play each and type the correct text
+uv run python -m tacn_scanner.evaluation score --drafts    # WER of the live transcripts (no Whisper run)
+uv run python -m tacn_scanner.evaluation score             # re-transcribe the labelled clips with current settings
+uv run python -m tacn_scanner.evaluation score --set vad_filter=False --name no-vad   # try a faster-whisper option
+uv run python -m tacn_scanner.evaluation compare           # every saved run side by side, against the current labels
 ```
 
-The last install records where the checkout is, so repeat it if you move the directory. (A moved venv's own scripts, such as `venv/bin/pip`, stop working too; the `./venv/bin/python -m …` form always does.)
+Don't skip `uv venv`: the `.venv/` that `uv sync` or `uv run` creates on its own can't see Ubuntu's numpy and scipy, and uv is told never to install them from PyPI. If you get `No module named 'numpy'`, or have moved the checkout, run both commands again (`uv venv --clear --system-site-packages`).
 
-`brotli>=1.2` matters on systems whose packaged brotli is 1.1: the old version crashes Hugging Face model downloads with `process() takes no keyword arguments`.
+The `brotli>=1.2` in `pyproject.toml` matters on systems whose packaged brotli is 1.1: the old version crashes Hugging Face model downloads with `process() takes no keyword arguments`.
 
 Labels and the sampled calls live in `testset/`, so the set survives clearing `logs/`. Scoring ignores case, punctuation and number formatting ("10-8" = "ten eight").
 
@@ -347,13 +346,14 @@ CrisperWhisper was also tried and was worse on radio numbers and unit IDs. large
 
 ## Development
 
-The code has a test suite and a lint configuration; neither needs Docker, the SDRs or the Whisper model. With the venv from [Measuring transcription accuracy](#measuring-transcription-accuracy):
+The code has a test suite and a lint configuration; neither needs Docker, the SDRs or the Whisper model. With the environment from [Measuring transcription accuracy](#measuring-transcription-accuracy):
 
 ```bash
-./venv/bin/python -m pip install -r requirements-dev.txt   # pytest and ruff
-./venv/bin/python -m pytest                       # a few seconds
-./venv/bin/ruff check .
+uv run pytest          # a few seconds
+uv run ruff check .
 ```
+
+Dependencies are in `pyproject.toml`, in one group per image (`api`, `transcriber`) plus `dev` for the host, and `uv.lock` pins everything they pull in. After editing them, run `uv lock` (or use `uv add --group …`, which does it) and commit both files; the image build fails if they disagree.
 
 The tests don't measure transcription accuracy; `tacn_scanner.evaluation` does. The code is the `tacn_scanner` package:
 
@@ -367,7 +367,7 @@ The tests don't measure transcription accuracy; `tacn_scanner.evaluation` does. 
 | `tests/` | The test suite |
 | `docker/` | The images |
 
-Each command is run as a module and has `--help`, e.g. `./venv/bin/python -m tacn_scanner.transcriber --help`. `AGENTS.md` has the details for changing the code.
+Each command is run as a module and has `--help`, e.g. `uv run python -m tacn_scanner.transcriber --help`. `AGENTS.md` has the details for changing the code.
 
 ## Radio system
 

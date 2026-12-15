@@ -1,18 +1,58 @@
-# The tacn_scanner package (src/) and the tools' configuration. Only the host venv installs the package
-# (./venv/bin/python -m pip install --no-deps -e .); the images copy in the modules they need (docker/Dockerfile).
-# Tests: ./venv/bin/python -m pytest    Lint: ./venv/bin/ruff check .    (requirements-dev.txt)
+# The tacn_scanner package (src/), its dependencies (locked in uv.lock) and the tools' configuration.
+# Host: uv venv --system-site-packages && uv sync    Tests: uv run pytest    Lint: uv run ruff check .
+# The images install only their dependency group and copy in the modules they need (docker/Dockerfile).
 
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
-# No dependencies here on purpose: requirements*.txt pin them, and numpy and scipy must be Ubuntu's own
-# builds (see requirements.txt), which a dependency on them could replace with PyPI's.
+# The dependencies are in the groups below, one per image, because no service needs them all.
 [project]
 name = "tacn-scanner"
 version = "1.0"
 description = "Records, transcribes and serves a P25 radio system's calls"
-requires-python = ">=3.12"
+requires-python = "==3.12.*"    # Ubuntu 24.04's Python, which its numpy and scipy are built for
+
+[dependency-groups]
+# tacn_scanner.api and tacn_scanner.db.
+api = [
+    "fastapi==0.167.0",
+    "starlette==1.10.0",
+    "pydantic==2.14.4",
+    "pydantic-core==2.50.5",
+    "uvicorn==0.56.0",
+    "websockets==17.4",          # uvicorn's WebSocket support (/api/ws)
+    "sqlalchemy==2.1.10",
+]
+# tacn_scanner.transcriber, pinned to the versions the test set results were measured with. It also writes the
+# database, hence the api group (none of which depends on numpy).
+transcriber = [
+    {include-group = "api"},
+    "faster-whisper==1.2.1",
+    "ctranslate2==4.8.5",        # keep CT2_VERSION in docker/Dockerfile in step
+    # Dependencies of faster-whisper, pinned too (onnxruntime runs the VAD).
+    "onnxruntime==1.31.1",
+    "tokenizers==0.23.3",
+    "av==19.0.2",
+    "huggingface-hub==2.4.0",
+]
+# The host's environment (uv sync installs this group by default): the transcriber's packages, for
+# tacn_scanner.evaluation, plus tests and lint.
+dev = [
+    {include-group = "transcriber"},
+    "pytest==9.2.0",
+    "httpx2==2.18.1",            # Starlette's TestClient (FastAPI's) uses it
+    "ruff==0.17.7",
+    "brotli>=1.2",               # shadows Ubuntu's brotli 1.1, visible through --system-site-packages
+]
+
+[tool.uv]
+required-version = ">=0.12"
+python-preference = "only-system"
+# numpy (1.26.4) and scipy (1.11.4) must be Ubuntu 24.04's python3-numpy and python3-scipy, in the image and on
+# the host alike: PyPI's numpy gives a worse word error rate (see docker/Dockerfile). Never install them from PyPI,
+# even though ctranslate2 and onnxruntime ask for numpy.
+exclude-dependencies = ["numpy", "scipy"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -30,7 +70,7 @@ faulthandler_timeout = 60    # a hung test (e.g. a WebSocket waiting for a messa
 [tool.ruff]
 line-length = 130            # the code's own limit: its longest lines are 126-129 characters
 target-version = "py312"     # the images' Python (Ubuntu 24.04's, and python:3.12-slim)
-extend-exclude = ["venv", "logs", "testset"]
+extend-exclude = [".venv", "venv", "logs", "testset"]
 
 [tool.ruff.lint]
 select = [
