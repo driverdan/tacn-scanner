@@ -15,7 +15,10 @@ const state = {
   page: 0,             // 0: the live page (newest PAGE rows); n: the nth page of history
   cursors: [],         // cursors[n]: {ts, id} of the last row of page n-1; page n starts after it
   more: false,         // older rows exist
-  away: 0,             // live transmissions that arrived while on a history page
+  jump: null,          // the history opened at a call: {call, tx, top}. tx: the transmission clicked (or null);
+                       // top: {ts, id} where the page starts, null until the call has been fetched
+  followed: false,     // the feed is subscribed with these filters
+  away: 0,             // live transmissions that arrived while not on the live page
   paused: false,
   pending: [],         // transmissions that arrived while paused
   unseen: 0,           // arrived while scrolled down
@@ -29,6 +32,8 @@ const listen = {
   queue: [],           // live transmissions waiting to be played
   dropped: 0,
 };
+
+const notLive = () => state.page > 0 || state.jump !== null;
 
 let playing = null;    // {t, endAt, live, done}: what the player is playing
 
@@ -71,7 +76,9 @@ function ago(date) {
 
 function debounce(fn, ms) {
   let timer;
-  return (...args) => { clearTimeout(timer); timer = setTimeout(() => fn(...args), ms); };
+  const later = (...args) => { clearTimeout(timer); timer = setTimeout(() => fn(...args), ms); };
+  later.cancel = () => clearTimeout(timer);
+  return later;
 }
 
 // localStorage can be disabled (it throws then) or hold anything: settings are only a convenience.
@@ -81,6 +88,7 @@ const store = {
 };
 
 const isTgid = (x) => Number.isInteger(x) && x > 0;
+const isId = (x) => Number.isSafeInteger(x) && x > 0;
 
 function cleanFilters(f) {
   // Filters from storage, with anything of the wrong shape dropped.
@@ -96,6 +104,10 @@ function cleanFilters(f) {
 
 const ridOf = (f) => (/^\d+$/.test(f.rid.trim()) ? Number(f.rid.trim()) : null);
 
+// Text or a radio ID that really filters something: what params() sends.
+const searching = (f) => f.q.trim() !== "" || ridOf(f) !== null;
+const withoutSearch = (f) => ({ ...f, q: "", rid: "" });
+
 function params(f, extra = {}) {
   const p = new URLSearchParams();
   f.category.forEach((c) => p.append("category", c));
@@ -109,7 +121,7 @@ function params(f, extra = {}) {
 
 async function getJSON(url) {
   const r = await fetch(url);
-  if (!r.ok) throw new Error(`${url}: ${r.status}`);
+  if (!r.ok) throw Object.assign(new Error(`${url}: ${r.status}`), { status: r.status });
   return r.json();
 }
 
@@ -264,20 +276,25 @@ class FilterBar {
           el("button", { type: "button", onclick: () => this.onChange({ tgid: [] }) }, "Clear")),
         this.tgList));
 
+    this.typed = ["q", "rid"].map((k) => debounce((e) => this.onChange({ [k]: e.target.value }), 400));
     this.q = this.search ? el("input", {
       type: "search", class: "q", placeholder: "Search text", "aria-label": "Search text", autocomplete: "off",
-      oninput: debounce((e) => this.onChange({ q: e.target.value }), 400),
+      oninput: this.typed[0],
     }) : null;
     this.rid = el("input", {
       type: "search", class: "rid-input", placeholder: "Radio ID", "aria-label": "Radio ID",
       inputmode: "numeric", autocomplete: "off",
-      oninput: debounce((e) => this.onChange({ rid: e.target.value }), 400),
+      oninput: this.typed[1],
     });
     const reset = el("button", { type: "button", onclick: () => this.onChange(emptyFilters()) }, "Reset");
     this.root.replaceChildren(...[this.chips, this.agency, picker, this.q, this.rid, reset].filter(Boolean));
   }
 
-  sync(f) {
+  cancel() {  // forget what was typed but not yet applied
+    for (const t of this.typed || []) t.cancel();
+  }
+
+  sync(f, force = false) {  // force: also the field being typed in
     this.filters = f;
     if (!this.chips) return;
     for (const b of this.chips.children) {
@@ -289,8 +306,8 @@ class FilterBar {
     const names = f.tgid.map((id) => (this.talkgroups.find((t) => t.tgid === id) || { name: String(id) }).name);
     this.tgSummary.textContent = names.length === 0 ? "All talkgroups"
       : names.length === 1 ? names[0] : `${names.length} talkgroups`;
-    if (this.q && document.activeElement !== this.q) this.q.value = f.q;
-    if (document.activeElement !== this.rid) this.rid.value = f.rid;
+    if (this.q && (force || document.activeElement !== this.q)) this.q.value = f.q;
+    if (force || document.activeElement !== this.rid) this.rid.value = f.rid;
   }
 }
 
@@ -325,10 +342,24 @@ function renderText(t) {
   return box;
 }
 
+const modified = (e) => e.ctrlKey || e.metaKey || e.shiftKey || e.altKey;
+
 function renderRow(t) {
   const d = new Date(t.time);
-  const time = el("time", { datetime: t.time, title: d.toLocaleString() }, clock(d),
+  let time = el("time", { datetime: t.time, title: d.toLocaleString() }, clock(d),
     sameDay(d, new Date()) ? null : el("span", { class: "date" }, d.toLocaleDateString()));
+  const opens = searching(state.filters);  // a search result leads to the history at its call
+  if (opens) {
+    time = el("a", {
+      class: "when", title: "Show the history at this call",
+      href: `?${params(withoutSearch(state.filters), { call: t.call_id, tx: t.id })}`,
+      onclick: (e) => {
+        if (modified(e)) return;  // a new tab or window
+        e.preventDefault();
+        openCall(t.call_id, t.id, true);
+      },
+    }, time);
+  }
   const name = el("a", {
     class: "name", href: "#", style: `color:${tgColor(t.tgid)}`,
     title: `${t.talkgroup} (${t.tgid})${t.agency ? " · " + t.agency : ""} (click to show only this talkgroup)`,
@@ -350,6 +381,11 @@ function renderRow(t) {
     el("div", { class: "tg" }, name, meta),
     renderText(t));
   if (playing && playing.t.id === t.id) row.classList.add("playing");
+  if (opens) row.classList.add("opens");
+  if (state.jump && state.jump.tx === t.id) {
+    row.classList.add("hit");
+    row.setAttribute("aria-current", "true");
+  } else if (state.jump && state.jump.call === t.call_id) row.classList.add("in-call");
   return row;
 }
 
@@ -400,16 +436,42 @@ function clearRows() {
 
 function updateBanner() {
   const b = $("new-banner");
-  const n = state.page ? state.away : state.paused ? state.pending.length : state.unseen;
+  const n = notLive() ? state.away : state.paused ? state.pending.length : state.unseen;
   b.hidden = n === 0;
-  b.textContent = state.page ? `${n} new · back to latest` : state.paused ? `${n} new · resume` : `↑ ${n} new`;
+  b.textContent = notLive() ? `${n} new · back to latest` : state.paused ? `${n} new · resume` : `↑ ${n} new`;
+}
+
+function rangeLabel() {  // the times the rows cover, newest first like the list
+  if (!state.rows.length) return "";
+  const at = (r) => {
+    const d = new Date(r.t.time);
+    return sameDay(d, new Date()) ? clock(d) : `${d.toLocaleDateString()} ${clock(d)}`;
+  };
+  return `${at(state.rows[0])} – ${at(state.rows[state.rows.length - 1])}`;
 }
 
 function updatePager() {
-  $("newer").hidden = state.page === 0;
+  const jump = state.jump !== null;
+  $("pager-top").hidden = $("latest-bottom").hidden = !jump;
+  $("newer").hidden = !notLive();
   $("older").hidden = !state.more;
-  $("page-label").textContent = state.page ? `Page ${state.page + 1}`
+  $("page-label").textContent = jump ? rangeLabel() : state.page ? `Page ${state.page + 1}`
     : state.rows.length ? `Latest ${state.rows.length}` : "";
+}
+
+function setPaging(on) {
+  for (const id of ["older", "newer", "newer-top"]) $(id).disabled = !on;
+}
+
+function setNotice(text) {
+  $("notice").textContent = text;
+  $("notice").hidden = !text;
+}
+
+function showRow(id) {  // scroll to a row; false if it isn't on the page
+  const r = state.rows.find((x) => x.t.id === id);
+  if (r) r.el.scrollIntoView({ block: "center" });
+  return !!r;
 }
 
 // ---------------------------------------------------------------- the list
@@ -417,7 +479,8 @@ function updatePager() {
 const listFeed = new FeedSocket({
   onTransmission: (t) => {
     noteLatest(new Date());
-    if (state.page) { state.away++; updateBanner(); return; }
+    if (!state.followed) return;  // a reconnect sent the old filters, and the list is still loading
+    if (notLive()) { state.away++; updateBanner(); return; }
     if (state.paused) {
       state.pending.push(t);
       if (state.pending.length > PAGE) state.pending.shift();  // only the newest PAGE can be shown anyway
@@ -429,43 +492,73 @@ const listFeed = new FeedSocket({
   },
   onState: () => setStatus(currentStatus()),
   onGap: () => {  // missed more than the server can replay
+    if (!state.followed) return;
     if (Date.now() - state.loadedAt < 10000) {  // reloading wouldn't help: carry on from the present
       listFeed.subscribe(state.filters, null);
       return;
     }
-    if (state.page) listFeed.subscribe(state.filters, null);  // the live page reloads anyway on return
+    if (notLive()) listFeed.subscribe(state.filters, null);  // the live page reloads anyway on return
     else load();
   },
 });
 
-async function load() {
-  // The live page: the newest PAGE rows, then a (re)subscription to the feed with these filters.
-  const seq = ++state.loadSeq;
+const fetchPage = (filters, extra = {}) =>
+  getJSON(`/api/transmissions?${params(filters, { limit: PAGE, words: true, ...extra })}`);
+
+function blank() {
+  // An empty live page, to be filled. What the old filters still deliver mustn't land in the new list.
   state.page = 0;
   state.cursors = [];
+  state.jump = null;
   state.away = 0;
-  listFeed.invalidate();  // what the old filters still deliver mustn't land in the new list
+  state.followed = false;
+  listFeed.invalidate();
   clearRows();
   state.more = false;
   updatePager();  // page 0 now: hide ← Newer, which would go to page -1 while this loads
+  setPaging(false);  // until fill(): there are no rows to page from
   setStatus("connecting");
+}
+
+function follow(lastId) {  // replays anything stored since the page was read
+  state.followed = true;
+  listFeed.subscribe(state.filters, lastId);
+}
+
+function fill(page) {
+  page.items.forEach((t) => insert(t, false));
+  state.more = page.next_offset !== null;
+  $("empty").hidden = page.items.length > 0;
+  updatePager();
+  setPaging(true);
+}
+
+async function load(scroll = () => {}) {
+  // The live page: the newest PAGE rows, then a (re)subscription to the feed with these filters.
+  // scroll() runs once the rows are there.
+  const seq = ++state.loadSeq;
+  blank();
   try {
-    const page = await getJSON(`/api/transmissions?${params(state.filters, { limit: PAGE, words: true })}`);
+    const page = await fetchPage(state.filters);
     if (seq !== state.loadSeq) return;  // the filters changed meanwhile
-    page.items.forEach((t) => insert(t, false));
-    state.more = page.next_offset !== null;
-    $("empty").hidden = page.items.length > 0;
-    updatePager();
+    fill(page);
     state.loadedAt = Date.now();
-    listFeed.subscribe(state.filters, page.last_id);  // replays anything stored since the page was read
+    if (new URLSearchParams(location.search).has("call")) writeURL();  // left the history at a call
+    follow(page.last_id);
+    scroll();
   } catch (e) {
-    if (seq === state.loadSeq) { setStatus("down"); setTimeout(() => seq === state.loadSeq && load(), 5000); }
+    if (seq === state.loadSeq) { setStatus("down"); setTimeout(() => seq === state.loadSeq && load(scroll), 5000); }
   }
+}
+
+function savePage(page) {  // where openCall() saved a page in this history entry, keep it the one on screen
+  if (history.state) history.replaceState({ ...history.state, page, cursors: state.cursors }, "");
 }
 
 async function goPage(n) {
   // Page n of history. The feed stays subscribed: new transmissions are counted, not shown.
-  if (n <= 0) { load(); window.scrollTo(0, 0); return; }
+  setNotice("");
+  if (n <= 0) { savePage(0); load(); window.scrollTo(0, 0); return; }
   let cursor = state.cursors[n];
   if (n > state.page) {
     if (!state.rows.length) return;
@@ -474,7 +567,7 @@ async function goPage(n) {
   }
   if (!cursor) return;
   const seq = ++state.loadSeq;
-  $("older").disabled = $("newer").disabled = true;
+  setPaging(false);
   try {
     const page = await getJSON(`/api/transmissions?${params(state.filters, {
       limit: PAGE, words: true, before_time: cursor.ts, before_id: cursor.id })}`);
@@ -482,6 +575,7 @@ async function goPage(n) {
     if (state.page === 0) state.away = 0;
     state.cursors[n] = cursor;  // only now: a failed fetch leaves everything as it was, to try again
     state.page = n;
+    savePage(n);
     const away = state.away;
     clearRows();
     state.away = away;
@@ -491,6 +585,7 @@ async function goPage(n) {
     $("empty").hidden = page.items.length > 0;
     updatePager();
     updateBanner();
+    if (!state.followed) follow(page.last_id);
     setStatus(currentStatus());
     window.scrollTo(0, 0);
   } catch (e) {
@@ -501,13 +596,147 @@ async function goPage(n) {
     setStatus("down");
     $("page-label").textContent = `Couldn't load page ${n + 1}. Try again.`;
   } finally {
-    $("older").disabled = $("newer").disabled = false;
+    if (seq === state.loadSeq) setPaging(true);  // otherwise what replaced this does it
   }
 }
 
+// ---------------------------------------------------------------- the history at a call
+
+const position = (t) => ({ ts: t.ts, id: t.id });
+// before_id is exclusive: + 1 includes the transmission at `top` itself.
+const fromTop = (top) => ({ before_time: top.ts, before_id: top.id + 1 });
+
+async function callTop(call) {  // where the history at a call starts: its last transmission with text
+  const txs = (await getJSON(`/api/calls/${call}`)).transmissions;
+  if (!txs.length) throw Object.assign(new Error(`call ${call} has no transmissions`), { status: 404 });
+  const shown = txs.some((t) => t.text) ? txs.filter((t) => t.text) : txs;
+  return position(shown.reduce((a, b) => (newer(b, a) ? b : a)));
+}
+
+async function openCall(call, tx, clicked = false) {
+  // The history from a call back, without the search. clicked: on a search result, which stays on the page
+  // until the call is there; otherwise (from the address) there is nothing to keep, so retry until it loads.
+  if (clicked) listBar.cancel();  // a search typed just before the click would replace the call
+  setNotice("");
+  const seq = ++state.loadSeq;
+  const filters = withoutSearch(state.filters);
+  if (!clicked) {
+    blank();
+    state.jump = { call, tx, top: null };
+    updatePager();
+  }
+  try {
+    const top = await callTop(call);
+    const page = await fetchPage(filters, fromTop(top));
+    if (seq !== state.loadSeq) return;
+    if (clicked) {  // for Back: which page of the search this was, and the row
+      history.replaceState({ page: state.page, cursors: state.cursors, tx }, "");
+    }
+    blank();
+    unpause();  // the button is hidden here, and the live page would come back paused
+    if (clicked) {  // otherwise they are set already, and a search being typed during a retry must stay
+      state.filters = filters;
+      listBar.sync(filters, true);
+    }
+    state.jump = { call, tx, top };
+    writeURL(clicked);
+    showJump(page);
+    if (clicked) focusHit();
+  } catch (e) {
+    if (seq !== state.loadSeq) return;
+    if (e.status === 404) {
+      load();
+      setNotice("That call wasn't found. Showing the latest.");
+    } else if (clicked) {
+      console.warn("call", call, e);
+      listBar.sync(state.filters, true);
+      setNotice("Couldn't load the call. Click it to try again.");
+      setPaging(true);  // off if the click came while another page was loading
+    } else {
+      setStatus("down");
+      setTimeout(() => seq === state.loadSeq && openCall(call, tx), 5000);
+    }
+  }
+}
+
+function focusHit() {
+  // The focus was on the clicked row's link, which is gone: carry on from the same transmission.
+  const hit = document.querySelector("#feed .hit");
+  if (!hit || document.activeElement !== document.body) return;  // or the user has moved on
+  hit.tabIndex = -1;
+  hit.focus({ preventScroll: true });
+}
+
+function showJump(page) {
+  fill(page);
+  follow(page.last_id);
+  setStatus(currentStatus());
+  window.scrollTo(0, 0);
+}
+
+async function reloadJump() {
+  // The filters changed: the same point in time with the new ones.
+  const jump = state.jump;
+  if (!jump.top) { openCall(jump.call, jump.tx); return; }  // still loading
+  const seq = ++state.loadSeq;
+  blank();
+  state.jump = jump;
+  updatePager();
+  try {
+    const page = await fetchPage(state.filters, fromTop(jump.top));
+    if (seq === state.loadSeq) showJump(page);
+  } catch (e) {
+    if (seq === state.loadSeq) { setStatus("down"); setTimeout(() => seq === state.loadSeq && reloadJump(), 5000); }
+  }
+}
+
+async function pageJump(towardsNow) {
+  // Older: what comes after the last row. Newer: what comes before the page's start, or the live page if
+  // that reaches it. The feed stays subscribed.
+  const { jump, rows } = state;
+  if (!jump.top || (!towardsNow && !rows.length)) return;
+  setNotice("");
+  const seq = ++state.loadSeq;
+  setPaging(false);
+  try {
+    let extra;
+    if (towardsNow) extra = { order: "asc", after_time: jump.top.ts, after_id: jump.top.id };
+    else {
+      const last = rows[rows.length - 1].t;
+      extra = { before_time: last.ts, before_id: last.id };
+    }
+    const page = await fetchPage(state.filters, extra);
+    if (seq !== state.loadSeq) return;
+    const bottom = () => window.scrollTo(0, document.documentElement.scrollHeight);
+    if (towardsNow && page.items.length < PAGE) {  // the live page reaches down to this one
+      const first = rows.length ? rows[0].t.id : null;
+      load(() => showRow(first) || bottom());
+      return;
+    }
+    const older = towardsNow ? rows.length > 0 || state.more : page.next_offset !== null;
+    clearRows();
+    fill(page);
+    state.more = older;
+    if (state.rows.length) state.jump = { ...jump, top: position(state.rows[0].t) };
+    updatePager();
+    if (!state.followed) follow(page.last_id);
+    setStatus(currentStatus());
+    if (towardsNow) bottom(); else window.scrollTo(0, 0);
+  } catch (e) {
+    if (seq !== state.loadSeq) return;
+    console.warn("page", e);
+    setStatus("down");
+    setNotice("Couldn't load the page. Try again.");
+  } finally {
+    if (seq === state.loadSeq) setPaging(true);  // otherwise what replaced this does it
+  }
+}
+
+// ---------------------------------------------------------------- status and address
+
 function currentStatus() {
   if (!listFeed.isOpen) return "connecting";
-  return state.page ? "history" : state.paused ? "paused" : "live";
+  return notLive() ? "history" : state.paused ? "paused" : "live";
 }
 
 function setStatus(s) {
@@ -515,7 +744,7 @@ function setStatus(s) {
   const e = $("status");
   e.className = `status ${s}`;
   e.textContent = labels[s];
-  $("pause").hidden = state.page > 0;  // also while "down" after a failed history fetch
+  $("pause").hidden = notLive();  // also while "down" after a failed history fetch
 }
 
 let latest = null;
@@ -531,14 +760,22 @@ async function pollHealth() {
 const listBar = new FilterBar($("list-filters"), { search: true, onChange: (c) => setFilters(c) });
 
 function setFilters(changes) {
+  setNotice("");
   Object.assign(state.filters, changes);
   listBar.sync(state.filters);
-  const p = params(state.filters);
-  history.replaceState(null, "", p.toString() ? `?${p}` : location.pathname);
-  load();
+  if (state.jump && searching(state.filters)) state.jump = null;  // a search starts from the latest
+  writeURL();
+  if (state.jump) reloadJump();  // the other filters keep the place in time
+  else load();
 }
 
-function readURL() {
+function writeURL(push = false) {
+  const { call, tx } = state.jump || {};
+  const p = params(state.filters, { ...(call && { call }), ...(tx && { tx }) }).toString();
+  history[push ? "pushState" : "replaceState"](null, "", p ? `?${p}` : location.pathname);
+}
+
+function readURL() {  // sets the filters; returns the call to open, if any
   const p = new URLSearchParams(location.search);
   state.filters = {
     category: p.getAll("category"),
@@ -547,12 +784,55 @@ function readURL() {
     q: p.get("q") || "",
     rid: p.get("rid") || "",
   };
+  const call = Number(p.get("call")), tx = Number(p.get("tx"));
+  if (!isId(call)) return null;
+  state.filters = withoutSearch(state.filters);
+  return { call, tx: isId(tx) ? tx : null };
 }
 
-function resume() {
+function showEntry(entry) {
+  // What the address says: at the start, and on Back and Forward. entry: what openCall() saved in the
+  // search's history entry, {page, cursors, tx}, or null.
+  listBar.cancel();
+  setNotice("");
+  const jump = readURL();
+  listBar.sync(state.filters, true);
+  if (jump) { openCall(jump.call, jump.tx); return; }
+  const scroll = () => (entry && showRow(entry.tx)) || window.scrollTo(0, 0);
+  if (entry && entry.page > 0 && entry.cursors[entry.page]) restorePage(entry, scroll);
+  else load(scroll);
+}
+
+async function restorePage(entry, scroll) {
+  // A page of search results, from scratch: goPage() moves between pages of the list that is there.
+  const seq = ++state.loadSeq;
+  blank();
+  state.page = entry.page;
+  state.cursors = entry.cursors;
+  updatePager();
+  const cursor = entry.cursors[entry.page];
+  try {
+    const page = await fetchPage(state.filters, { before_time: cursor.ts, before_id: cursor.id });
+    if (seq !== state.loadSeq) return;
+    fill(page);
+    follow(page.last_id);
+    setStatus(currentStatus());
+    scroll();
+  } catch (e) {
+    if (seq !== state.loadSeq) return;
+    setStatus("down");
+    setTimeout(() => seq === state.loadSeq && restorePage(entry, scroll), 5000);
+  }
+}
+
+function unpause() {
   state.paused = false;
   $("pause").setAttribute("aria-pressed", "false");
   $("pause").textContent = "Pause";
+}
+
+function resume() {
+  unpause();
   const pending = state.pending;
   state.pending = [];
   pending.forEach((t) => insert(t, true));
@@ -724,8 +1004,20 @@ function readListenFilters() {
 
 // ---------------------------------------------------------------- wiring
 
-$("older").addEventListener("click", () => goPage(state.page + 1));
-$("newer").addEventListener("click", () => goPage(state.page - 1));
+$("older").addEventListener("click", () => (state.jump ? pageJump(false) : goPage(state.page + 1)));
+$("newer").addEventListener("click", () => (state.jump ? pageJump(true) : goPage(state.page - 1)));
+$("newer-top").addEventListener("click", () => pageJump(true));
+for (const id of ["latest-top", "latest-bottom"]) $(id).addEventListener("click", () => goPage(0));
+
+$("feed").addEventListener("click", (e) => {  // a search result opens the history at its call
+  const row = e.target.closest(".tx.opens");
+  if (!row || modified(e) || e.target.closest("button, a")) return;  // the time link opens new tabs
+  if (!getSelection().isCollapsed) return;  // text was selected
+  const r = state.rows.find((x) => x.el === row);
+  if (r) openCall(r.t.call_id, r.t.id, true);
+});
+
+history.scrollRestoration = "manual";  // the browser would scroll before the rows are there
 
 $("pause").addEventListener("click", () => {
   if (state.paused) return resume();
@@ -736,7 +1028,7 @@ $("pause").addEventListener("click", () => {
 });
 
 $("new-banner").addEventListener("click", () => {
-  if (state.page) return goPage(0);
+  if (notLive()) return goPage(0);
   if (state.paused) resume();
   window.scrollTo({ top: 0, behavior: "smooth" });
   state.unseen = 0;
@@ -774,7 +1066,6 @@ setInterval(showLatest, 10000);
 setInterval(pollHealth, 30000);
 
 (async function init() {
-  readURL();
   readListenFilters();
   try {
     state.talkgroups = await getJSON("/api/talkgroups");
@@ -782,10 +1073,10 @@ setInterval(pollHealth, 30000);
     state.talkgroups = [];
   }
   listBar.build(state.talkgroups);
-  listBar.sync(state.filters);
   listenBar.build(state.talkgroups);
   listenBar.sync(listen.filters);
   updateNow();
   pollHealth();
-  load();
+  showEntry(history.state);
+  window.addEventListener("popstate", (e) => showEntry(e.state));
 })();

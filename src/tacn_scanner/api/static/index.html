@@ -51,9 +51,15 @@
   <button id="new-banner" class="new-banner" type="button" hidden></button>
 
   <main>
+    <p id="notice" class="notice" role="status" hidden></p>
+    <nav id="pager-top" class="pager" aria-label="Pages (top)" hidden>
+      <button id="latest-top" type="button">Latest</button>
+      <button id="newer-top" type="button">← Newer</button>
+    </nav>
     <ol id="feed" class="feed" aria-live="polite"></ol>
     <p id="empty" class="muted center" hidden>No transmissions match.</p>
     <nav class="pager" aria-label="Pages">
+      <button id="latest-bottom" type="button" hidden>Latest</button>
       <button id="newer" type="button" hidden>← Newer</button>
       <span id="page-label" class="muted"></span>
       <button id="older" type="button" hidden>Older →</button>

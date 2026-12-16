@@ -181,6 +181,35 @@ def test_keyset_pagination_on_calls(client, ties):
     assert [c["id"] for c in page] == ids[2:4]
 
 
+def test_forward_keyset_pagination_doesnt_skip_or_repeat_ties(client, ties):
+    body = client.get("/api/transmissions?order=asc&limit=3").json()
+    seen = [i["id"] for i in body["items"]]
+    while body["next_offset"] is not None:
+        last = body["items"][-1]
+        body = client.get(f"/api/transmissions?order=asc&limit=3&after_time={last['ts']}&after_id={last['id']}").json()
+        seen += [i["id"] for i in body["items"]]
+    assert seen == list(range(1, 13))
+    last = body["items"][-1]
+    assert client.get(f"/api/transmissions?order=asc&after_time={last['ts']}&after_id={last['id']}").json()["items"] == []
+
+
+def test_forward_keyset_pagination_takes_times_as_returned(client, api_env):
+    eng, _ = api_env
+    add_talkgroups(eng, TALKGROUPS)
+    for i in range(3):
+        add_call(eng, 1027, 1794173976.881, [(0.1 * k, 1, f"call {i} tx {k}") for k in range(3)])
+    items = client.get("/api/transmissions?order=asc").json()["items"]
+    for n, t in enumerate(items):
+        r = client.get("/api/transmissions", params={"order": "asc", "after_time": t["ts"], "after_id": t["id"]})
+        assert [i["id"] for i in r.json()["items"]] == [i["id"] for i in items[n + 1:]]
+
+
+def test_forward_keyset_pagination_on_calls(client, ties):
+    ids = [c["id"] for c in client.get("/api/calls?order=asc").json()["items"]]
+    page = client.get(f"/api/calls?order=asc&limit=2&after_time=1000&after_id={ids[4]}").json()["items"]
+    assert [c["id"] for c in page] == ids[5:7]
+
+
 # ---------------------------------------------------------------- input limits
 
 @pytest.mark.parametrize("query", [
@@ -189,6 +218,9 @@ def test_keyset_pagination_on_calls(client, ties):
     "&".join(["tgid=1"] * (MAX_LIST + 1)),
     "&".join(["category=law"] * (MAX_LIST + 1)),
     "before_time=1000", "before_id=5", "before_time=1000&before_id=5&order=asc",
+    "after_time=1000&order=asc", "after_id=5&order=asc", "after_time=1000&after_id=5", "after_time=1000&after_id=5&order=desc",
+    "after_time=1000&after_id=5&order=asc&before_time=2000&before_id=9",
+    "after_time=1000&after_id=5&before_time=2000&before_id=9",
     "tgid=abc", "since=yesterday",
 ])
 def test_bad_parameters_get_422(client, query):
