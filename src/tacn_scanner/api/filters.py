@@ -46,15 +46,22 @@ class Filters:
             "with before_id: only items that sort after this one in newest-first order: pass the last "
             "item's `ts` and `id` to get the next page without skipping items with the same time"))] = None,
         before_id: Annotated[int | None, Query()] = None,
+        after_time: Annotated[float | None, Query(description=(
+            "with after_id and order=asc: only items that sort after this one in oldest-first order: "
+            "before_time's counterpart, for paging towards the present"))] = None,
+        after_id: Annotated[int | None, Query()] = None,
         order: Annotated[Literal["asc", "desc"], Query(description="by time")] = "desc",
         limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = 100,
         offset: Annotated[int, Query(ge=0)] = 0,
     ):
         if (before_time is None) != (before_id is None) or (before_time is not None and order != "desc"):
             raise HTTPException(422, "before_time and before_id go together, with order=desc")
+        if (after_time is None) != (after_id is None) or (after_time is not None and order != "asc"):
+            raise HTTPException(422, "after_time and after_id go together, with order=asc")
         self.tgid, self.category, self.agency, self.rid, self.q = tgid, category, agency, rid, q
         self.since, self.until, self.order, self.limit, self.offset = epoch(since), epoch(until), order, limit, offset
         self.before = (before_time, before_id) if before_time is not None else None
+        self.after = (after_time, after_id) if after_time is not None else None
 
     def apply(self, stmt, model):
         """Add the filters to `stmt`, which selects from `model` (Call or Transmission)."""
@@ -76,6 +83,9 @@ class Filters:
         if self.before:
             bt, bid = self.before
             stmt = stmt.where(or_(model.start_time < bt, and_(model.start_time == bt, model.id < bid)))
+        if self.after:
+            at, aid = self.after  # the >= lets SQLite search the start_time index: the or_ alone makes it scan
+            stmt = stmt.where(model.start_time >= at, or_(model.start_time > at, model.id > aid))
         key = (model.start_time, model.id)
         stmt = stmt.order_by(*(k.desc() for k in key) if self.order == "desc" else key)
         return stmt.limit(self.limit + 1).offset(self.offset)
