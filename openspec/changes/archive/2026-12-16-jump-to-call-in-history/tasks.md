@@ -20,4 +20,4 @@
 
 - [x] 3.1 Run the script over every web UI scenario in `specs/history-browsing/spec.md`, and over the existing behaviour: live updates, Pause (also paused before opening a call), ordinary paging, the new-transmissions button, and a `gap` in the live page, ordinary history and the call view (made by replacing the scratch database with one whose ids are lower, and waiting for the feed's 60 s check), at desktop and phone width. Verify that all pass with no console or CSP errors
 - [x] 3.2 Verify that `uv run pytest` and `uv run ruff check .` pass
-- [ ] 3.3 After the user agrees, rebuild with `docker compose up -d --build api`. Verify that the transcriber wasn't restarted, and have the user confirm that a real search leads to the expected history
+- [x] 3.3 After the user agrees, rebuild with `docker compose up -d --build api`. Verify that the transcriber wasn't restarted, and have the user confirm that a real search leads to the expected history
