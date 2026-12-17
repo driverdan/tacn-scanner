@@ -65,7 +65,7 @@ services:
     env_file: config/scanner.conf    # WHISPER_MODEL, WHISPER_DEVICE
     volumes:
       - ./logs/trunk-recorder:/data
-      - pi-media:/data/media:ro
+      - trunk-recorder-media:/data/media:ro
       - ./config:/config:ro
       - ${HOME}/.cache/huggingface:/models    # the host's Hugging Face cache: no second model download
       - /etc/localtime:/etc/localtime:ro      # transcript times in the host's timezone
@@ -86,7 +86,7 @@ services:
     env_file: config/scanner.conf    # SCANNER_DB_URL, if set
     volumes:
       - ./logs/trunk-recorder:/data    # scanner.db (read and write: SQLite's WAL needs it)
-      - pi-media:/data/media:ro        # the recordings it serves
+      - trunk-recorder-media:/data/media:ro    # the recordings it serves
       - /etc/localtime:/etc/localtime:ro    # times in the host's timezone
     # Only this machine can reach it by default. To open it to the network, put API_ADDR=0.0.0.0 in .env:
     # it has no authentication.
@@ -99,7 +99,7 @@ services:
     logging: *logging
 
 volumes:
-  pi-media:
+  trunk-recorder-media:
     driver: local
     driver_opts:
       type: nfs

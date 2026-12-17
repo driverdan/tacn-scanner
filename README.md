@@ -54,12 +54,12 @@ The Whisper model (about 3 GB) downloads on the transcriber's first start, into 
 
 ### Two machines
 
-`compose.yaml` is set up for the two-machine layout: the transcriber's and the API's `media/` is the `pi-media` volume, an NFS mount (read-only) of `/home/dan/tacn-scanner/logs/trunk-recorder/media` on 192.168.8.132. The database (`scanner.db`) stays in the local `logs/trunk-recorder/`, on the transcriber's machine; keep it on a local disk, as SQLite isn't safe on NFS.
+`compose.yaml` is set up for the two-machine layout: the transcriber's and the API's `media/` is the `trunk-recorder-media` volume, an NFS mount (read-only) of `/home/dan/tacn-scanner/logs/trunk-recorder/media` on 192.168.8.132. The database (`scanner.db`) stays in the local `logs/trunk-recorder/`, on the transcriber's machine; keep it on a local disk, as SQLite isn't safe on NFS.
 
 - **On the SDR machine**, clone the repo, configure the SDR, and run trunk-recorder only: `docker compose up -d trunk-recorder`. Export its `logs/trunk-recorder/media` over NFS to the transcriber's network, e.g. in `/etc/exports`: `/home/dan/tacn-scanner/logs/trunk-recorder/media  192.168.8.0/24(ro,no_subtree_check)`, then `sudo exportfs -ra`.
-- **On the transcriber machine**, change the address and path under `volumes: pi-media:` at the end of `compose.yaml` to match, and run the transcriber and the API: `docker compose up -d --build transcriber api`. The host needs the NFS client (`sudo apt install nfs-common`). Don't start trunk-recorder there: its `scanner.conf` doesn't point at an SDR.
+- **On the transcriber machine**, change the address and path under `volumes: trunk-recorder-media:` at the end of `compose.yaml` to match, and run the transcriber and the API: `docker compose up -d --build transcriber api`. The host needs the NFS client (`sudo apt install nfs-common`). Don't start trunk-recorder there: its `scanner.conf` doesn't point at an SDR.
 
-**On one machine**, delete the `pi-media:/data/media:ro` lines from the transcriber's and the API's `volumes` and the `volumes:` block at the end of `compose.yaml`. Both containers then share the local `logs/trunk-recorder/`, and `docker compose up -d --build` starts everything.
+**On one machine**, delete the `trunk-recorder-media:/data/media:ro` lines from the transcriber's and the API's `volumes` and the `volumes:` block at the end of `compose.yaml`. Both containers then share the local `logs/trunk-recorder/`, and `docker compose up -d --build` starts everything.
 
 ## Running
 
