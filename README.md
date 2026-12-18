@@ -18,16 +18,18 @@ trunk-recorder  (container, robotastic/trunk-recorder:5.2.1, plus the SDRplay dr
         ▼
 transcriber  (container, built from docker/Dockerfile: src/tacn_scanner/transcriber/)
   • watches media/ for finished calls
+  • with a media archive: copies each call there first, and works from that copy
   • faster-whisper large-v3 (on the CPU, or an AMD GPU), one pass per call, split back per transmission
   • → logs/trunk-recorder/scanner.db (SQLite) + its log
         │
         ▼
 api  (container, src/tacn_scanner/api/: FastAPI)
   • web UI with live updates at http://127.0.0.1:8001
-  • transcripts by talkgroup, agency, category, radio ID, text and time; each call's audio (docs at /docs)
+  • transcripts by talkgroup, agency, category, radio ID, text and time; each call's audio, from the
+    media archive if there is one (docs at /docs)
 ```
 
-Docker Compose (`compose.yaml`) runs the containers. They share nothing but files in the run directory (the calls in `media/`, and the database), so any of them can be stopped, restarted or rebuilt without touching the others. trunk-recorder can run on a different machine.
+Docker Compose (`compose.yaml`) runs the containers. They share nothing but files in the run directory (the calls in `media/`, and the database), so any of them can be stopped, restarted or rebuilt without touching the others. trunk-recorder can run on a different machine. With a [media archive](#media-archive), the transcriber and the API also share that.
 
 The current setup uses two machines: a Raspberry Pi 4 with the RSP1B runs trunk-recorder and exports `media/` over NFS, and a desktop (Ryzen AI 9 HX 370) runs the transcriber on its integrated GPU. See [Two machines](#two-machines).
 
@@ -59,7 +61,42 @@ The Whisper model (about 3 GB) downloads on the transcriber's first start, into 
 - **On the SDR machine**, clone the repo, configure the SDR, and run trunk-recorder only: `docker compose up -d trunk-recorder`. Export its `logs/trunk-recorder/media` over NFS to the transcriber's network, e.g. in `/etc/exports`: `/home/dan/tacn-scanner/logs/trunk-recorder/media  192.168.8.0/24(ro,no_subtree_check)`, then `sudo exportfs -ra`.
 - **On the transcriber machine**, change the address and path under `volumes: trunk-recorder-media:` at the end of `compose.yaml` to match, and run the transcriber and the API: `docker compose up -d --build transcriber api`. The host needs the NFS client (`sudo apt install nfs-common`). Don't start trunk-recorder there: its `scanner.conf` doesn't point at an SDR.
 
+To keep the recordings on other storage than the SDR machine's, add a [media archive](#media-archive).
+
 **On one machine**, delete the `trunk-recorder-media:/data/media:ro` lines from the transcriber's and the API's `volumes` and the `volumes:` block at the end of `compose.yaml`. Both containers then share the local `logs/trunk-recorder/`, and `docker compose up -d --build` starts everything.
+
+### Media archive
+
+The media archive keeps the permanent copy of every recording on storage you choose: an SMB share (the current setup: `Scanner` on the NAS at 192.168.8.96), NFS, or a directory. trunk-recorder's `media/` then only needs to hold calls until they have been copied.
+
+- **Copying:** the transcriber copies each finished call there (its WAV, then its JSON, at the same path as in `media/`) before transcribing it, and transcribes it from the copy. It only ever reads `media/`. New calls are copied first, then calls that were already in `media/` when it started, newest first, whether or not they have been transcribed.
+- **Playback:** the API serves recordings from the archive. A call that hasn't been copied yet has no audio in the web UI until it is.
+- **Pruning `media/`:** a call can be deleted from `media/` once its JSON is in the archive: the WAV is always complete by then, and calls waiting to be transcribed are queued in the database (`pending_calls`), so they are transcribed after a restart even if `media/` no longer has them. Calls that are never archived (no complete WAV, or a JSON that isn't a call) are logged at each start of the transcriber and stay in `media/`.
+- **Outages:** while the archive can't be reached or written to (full, read-only), copying and transcription wait for it, with one log line when that starts and one when it ends, and then carry on: no call is lost, but live transcripts pause. If the archive can't be mounted when the transcriber or the API starts, Docker doesn't start the container, and doesn't try again on its own: run `docker compose up -d transcriber api` once it is back. The web UI is down meanwhile.
+
+To set it up, on the transcriber's machine:
+
+1. Put the archive's settings in `.env` next to `compose.yaml`, and `chmod 600 .env` (it holds the share's password). `.env.example` has them with comments: `cp .env.example .env` if you have no `.env` yet, else copy its media archive section into yours.
+
+   ```bash
+   MEDIA_ARCHIVE_TYPE=cifs
+   MEDIA_ARCHIVE_DEVICE=//192.168.8.96/Scanner
+   MEDIA_ARCHIVE_OPTS='username=scanner,password=secret,uid=1000,gid=1000,vers=3.0'
+   ```
+
+   `uid` and `gid` must be the containers' user (`SCANNER_UID`/`SCANNER_GID`, 1000 by default). Use the NAS's IP address: Docker may not resolve `.local` names. Docker mounts the share itself, without `mount.cifs`, so `credentials=FILE` doesn't work, and the password can't contain a comma or a `'`; keep the single quotes if it contains `$` or `#`. The password shows in `docker volume inspect` and `docker compose config`. For NFS: `MEDIA_ARCHIVE_TYPE=nfs`, `MEDIA_ARCHIVE_DEVICE=:/export/path`, `MEDIA_ARCHIVE_OPTS=addr=…,nfsvers=4.2`. For a directory on this machine: `MEDIA_ARCHIVE_TYPE=none`, `MEDIA_ARCHIVE_DEVICE=/path/to/dir` (it must exist and be writable by the containers' user), `MEDIA_ARCHIVE_OPTS=bind`.
+2. Add `compose.archive.yaml` to `COMPOSE_FILE` in `.env`, e.g. `COMPOSE_FILE=compose.yaml:compose.rocm.yaml:compose.archive.yaml`.
+3. `docker compose up -d --build transcriber api`. The transcriber's log says how many calls it found in `media/` to check; copying them runs alongside transcription.
+
+The transcriber's `--backfill` decides whether calls from before a start are transcribed. Without it, those already queued stay in `pending_calls`, which then keeps growing until a start with `--backfill`.
+
+**Changing the settings.** Docker keeps a volume's settings from when it was created, and `docker compose up` offers to recreate a volume whose settings changed (a new password, say). Do it yourself instead, with the containers stopped, so the share isn't mounted while the volume is removed: `docker compose rm -sf transcriber api`, then `docker volume rm tacn-scanner_media-archive`, then `docker compose up -d transcriber api`. Removing the volume doesn't touch the files on the share once it is unmounted. **Never run `docker compose down -v`**: it removes volumes, and removing one that is still mounted could delete the files on it.
+
+**Copies made by hand.** The transcriber treats a call as archived when the archive has its JSON and WAV, and only checks that WAV when the call isn't in the database yet. Let it do the copying rather than copying `media/` into the archive yourself; a copy cut short would look archived.
+
+**A call whose files are gone for good.** A call queued in `pending_calls` whose files are missing from the archive is logged ("leaving … for the next start") and kept, in case the archive comes back. If it never will, delete its row: `sqlite3 logs/trunk-recorder/scanner.db "delete from pending_calls where json_path = 'tacn/…json'"`.
+
+To transcribe calls that were put into the archive by hand (not through the transcriber), run the transcriber once on the archive itself (mounted at `/archive` in its container), without the archive setting: `docker compose run --rm -e SCANNER_ARCHIVE_DIR= transcriber --once --media-dir /archive`. It only reads the archive, and stores the same relative paths.
 
 ## Running
 
@@ -92,26 +129,27 @@ Everything goes under `logs/trunk-recorder/`:
 | File | What |
 |---|---|
 | `scanner.db` | The transcript database (SQLite, with its `-wal` and `-shm` files). See [Database](#database) |
-| `media/` | Each call's WAV and JSON from trunk-recorder (on the SDR machine, when there are two) |
+| `media/` | Each call's WAV and JSON from trunk-recorder (on the SDR machine, when there are two). With a [media archive](#media-archive), only until they have been copied there |
 | `transcripts.txt`, `transcripts.jsonl` | Written by versions before the database, and no longer. The transcriber imports `transcripts.jsonl` when it starts, until the import has finished once (see [Upgrading from transcripts.jsonl](#upgrading-from-transcriptsjsonl)). After that they can be deleted |
 | `scanner.db.pre-autoincrement` | A copy of the database from before a one-time schema upgrade (ids that are never reused), made the first time the new transcriber or API opens a database created earlier. It can be deleted once things work |
 | `transcripts.jsonl.imported` | Marks that import as done. Delete it to import again (calls already in the database are skipped) |
 
 The containers' own output is in Docker's logs (`docker compose logs trunk-recorder` or `transcriber`), capped at 100 MB per container. `backlog` warnings from the transcriber mean Whisper can't keep up.
 
-Nothing deletes old recordings or transcripts: `media/` and the database grow until you clear them. Deleting a recording from `media/` keeps its transcript, but the API can no longer serve its audio.
+Nothing deletes old recordings or transcripts: `media/` (or the media archive) and the database grow until you clear them. Deleting a recording keeps its transcript, but the API can no longer serve its audio. With a [media archive](#media-archive), a call can be deleted from `media/` once its JSON is in the archive; deleting it from the archive loses its audio.
 
 Encrypted calls are not recorded or transcribed.
 
 ### Database
 
-`scanner.db` has three tables:
+`scanner.db` has four tables:
 
 | Table | One row per | Holds |
 |---|---|---|
 | `talkgroups` | talkgroup | `tgid`, `name`, `agency`, `category` (`law`, `fire`, `ems`, `interop`), from `config/talkgroups.tsv` (reloaded when that file changes). A talkgroup heard but not listed there gets a row named by trunk-recorder's tag, with no agency or category |
 | `calls` | transcribed call | talkgroup, `start_time`/`stop_time`, `duration`, frequency, `emergency`, the joined `text`, the Whisper `model`, the `device` it ran on and how long it took (`proc_s`), the recording's `audio_path` and `json_path` (relative to `media/`), and trunk-recorder's whole call JSON (`meta`) |
 | `transmissions` | transmission (one radio keying up) | `call_id`, `idx` within the call, `rid` (radio ID), `offset` (seconds into the call's recording) and `duration`, `start_time`, frequency, `error_count`, `text`, and `words`: each word with Whisper's probability for it (0–1). On the test set 1.7% of words at 0.95 or above were wrong and 26% of those below 0.5, so a low value is a hint, not proof of an error |
+| `pending_calls` | call in the [media archive](#media-archive) not yet transcribed | `json_path` (relative to the archive), `start_time`, `old` (there before the transcriber's last start: transcribed only with `--backfill`), `ready` (its JSON and WAV are both in the archive) and `aside_run` (set when a run left it for the next start). Only used with an archive. Without `--backfill` its old rows are never transcribed, so it keeps growing until a start with `--backfill` |
 
 Times are Unix seconds. A call with no speech is stored too, with empty text, so that it isn't transcribed again.
 
@@ -314,7 +352,7 @@ For any SDR:
 uv venv --system-site-packages    # once; creates .venv/
 uv sync                           # the packages in uv.lock, and this project's own
 
-uv run python -m tacn_scanner.evaluation label --add 50    # sample 50 transmissions from the database, play each and type the correct text
+uv run python -m tacn_scanner.evaluation label --add 50    # sample 50 transmissions from the database, play each and type the correct text (from media/: see below)
 uv run python -m tacn_scanner.evaluation score --drafts    # WER of the live transcripts (no Whisper run)
 uv run python -m tacn_scanner.evaluation score             # re-transcribe the labelled clips with current settings
 uv run python -m tacn_scanner.evaluation score --set vad_filter=False --name no-vad   # try a faster-whisper option
@@ -325,7 +363,7 @@ Don't skip `uv venv`: the `.venv/` that `uv sync` or `uv run` creates on its own
 
 The `brotli>=1.2` in `pyproject.toml` matters on systems whose packaged brotli is 1.1: the old version crashes Hugging Face model downloads with `process() takes no keyword arguments`.
 
-Labels and the sampled calls live in `testset/`, so the set survives clearing `logs/`. Scoring ignores case, punctuation and number formatting ("10-8" = "ten eight").
+Labels and the sampled calls live in `testset/`, so the set survives clearing `logs/`. `label --add` copies each sampled call from `logs/trunk-recorder/media/` (`--tr-dir` for another run directory), so it can only sample calls still there; with a [media archive](#media-archive), point `--tr-dir` at a directory whose `media/` is the archive (e.g. a symlink to where the share is mounted) to sample older ones. Scoring ignores case, punctuation and number formatting ("10-8" = "ten eight").
 
 Results so far (2026-11-08, 187 clips, large-v3, on the CPU; [GPU](#gpu) has the GPU's numbers):
 

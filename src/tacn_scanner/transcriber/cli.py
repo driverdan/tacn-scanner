@@ -6,6 +6,11 @@ call is over. This program watches for new call JSONs, transcribes the audio wit
 faster-whisper, and splits the text back into the call's transmissions (freqList/srcList)
 using word timestamps, so each line carries the radio ID that spoke it.
 
+With --archive-dir, each complete call is first copied (WAV, then JSON) to the media archive, the
+permanent copy, and transcribed from there; the media dir is treated as temporary and only read. Calls
+waiting to be transcribed are queued in the database, so a restart loses none, even if the media dir
+has been pruned meanwhile. If the archive can't be reached, copying and transcription wait for it.
+
 Each call goes into the database (db/: one calls row plus one transmissions row per
 transmission, with talkgroup, radio ID, timing, word probabilities and the call's audio path), and
 each transmission with text is printed as one line. Calls already in the database are never redone.
@@ -29,6 +34,10 @@ def main():
     ap = argparse.ArgumentParser(prog="python -m tacn_scanner.transcriber", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--media-dir", default=os.path.join(DATA_DIR, "media"), help="trunk-recorder captureDir")
+    ap.add_argument("--archive-dir", default=os.environ.get("SCANNER_ARCHIVE_DIR") or None, metavar="DIR",
+                    help="media archive: copy each call from --media-dir there (the media dir is then only read) and "
+                         "transcribe it from there; paths in the database are relative to it "
+                         "(default: $SCANNER_ARCHIVE_DIR; empty or unset: no archive)")
     ap.add_argument("--db", default=None, metavar="URL",
                     help="SQLAlchemy database URL (default: $SCANNER_DB_URL, else sqlite:///<data dir>/scanner.db)")
     ap.add_argument("--backfill", action="store_true",
@@ -62,7 +71,8 @@ def main():
     if args.once:
         args.backfill = True
 
-    os.makedirs(args.media_dir, exist_ok=True)
+    if not args.archive_dir:
+        os.makedirs(args.media_dir, exist_ok=True)
     transcriber = Transcriber(args)
     signal.signal(signal.SIGTERM, transcriber.stop)
     signal.signal(signal.SIGINT, transcriber.stop)

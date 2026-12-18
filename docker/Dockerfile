@@ -34,7 +34,7 @@ FROM ubuntu:24.04 AS deps
 COPY --from=uv /uv /usr/local/bin/
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 python3-numpy python3-scipy \
+    && apt-get install -y --no-install-recommends ca-certificates python3 python3-numpy python3-scipy \
     && rm -rf /var/lib/apt/lists/* \
     && uv venv --no-cache --python /usr/bin/python3 --system-site-packages /opt/venv
 

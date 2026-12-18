@@ -35,16 +35,19 @@ class CallScanner:
         self.root, self.settle, self.clock = root, settle, clock
         self.dirs = {}  # path -> [mtime_ns, time that mtime was first seen, [subdirs], listed since it settled]
         self.seen = set()
+        self.failed = False  # the last scan couldn't read some directory (other than one removed meanwhile)
 
     def scan(self):
         """The paths of call JSONs not returned by an earlier scan."""
         found, visited, now = [], set(), self.clock()
+        self.failed = False
         stack = [self.root]
         while stack:
             d = stack.pop()
             try:
                 mtime = os.stat(d).st_mtime_ns
-            except OSError:  # removed since it was listed, or unreadable
+            except OSError as e:  # removed since it was listed, or unreadable
+                self.failed |= not isinstance(e, FileNotFoundError)
                 continue
             visited.add(d)
             state = self.dirs.get(d)
@@ -57,7 +60,8 @@ class CallScanner:
                 state[3] = True  # the settling listing
             try:
                 entries = list(os.scandir(d))
-            except OSError:
+            except OSError as e:
+                self.failed |= not isinstance(e, FileNotFoundError)
                 del self.dirs[d]
                 continue
             state[2] = [e.path for e in entries if e.is_dir()]

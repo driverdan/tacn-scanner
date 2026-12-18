@@ -125,3 +125,19 @@ def test_migrate_autoincrement_is_a_no_op_on_a_current_or_missing_database(tmp_p
     make_engine(f"sqlite:///{path}").dispose()
     migrate_autoincrement(path)
     assert not os.path.exists(path + ".pre-autoincrement")
+
+
+def test_make_engine_adds_pending_calls_to_an_existing_database(tmp_path):
+    path = tmp_path / "old.db"
+    url = "sqlite:///" + str(path)
+    eng = make_engine(url)
+    add_call(eng, 1027, 1000.0, [(0.0, 101, "one")], json_path="tacn/a.json")
+    with eng.begin() as c:
+        c.execute(text("DROP TABLE pending_calls"))   # as a database made before the table existed
+    eng.dispose()
+    eng = make_engine(url)
+    with eng.connect() as c:
+        names = {r[0] for r in c.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))}
+        assert "pending_calls" in names
+        assert c.execute(text("SELECT json_path FROM calls")).scalars().all() == ["tacn/a.json"]
+    eng.dispose()

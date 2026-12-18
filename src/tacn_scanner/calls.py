@@ -2,11 +2,21 @@
 
 Standard library only: the API image, which has no numpy, imports this through db/import_jsonl.py."""
 import json
+import re
 import time
+
+# trunk-recorder's call file names: <tgid>-<start epoch>_<freq>-call_<n>.json
+CALL_NAME = re.compile(r"(\d+)-(\d+(?:\.\d+)?)_(\d+(?:\.\d+)?)-call_\d+\.json$")
 
 
 def wav_of(json_path):
     return json_path[:-len(".json")] + ".wav"
+
+
+def name_start_time(path):
+    """The call's start (epoch seconds) from its JSON's file name; None if the name isn't trunk-recorder's."""
+    m = CALL_NAME.search(path)
+    return float(m.group(2)) if m else None
 
 
 def load_call(path, tries=3):
