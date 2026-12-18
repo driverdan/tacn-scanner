@@ -36,5 +36,5 @@
 - [x] 5.1 Run `uv run pytest` and `uv run ruff check .`; verify both pass
 - [x] 5.2 Run the transcriber image with `--once` on scratch source, archive and data directories holding a few calls from `testset/calls/`; verify the copies match the originals and the calls are in the scratch database
 - [x] 5.3 Delete the scratch originals and run the API image on the scratch archive; verify a call's audio plays with a range request
-- [ ] 5.4 Once the user has put the share's credentials in `.env`, mount a scratch folder on the share as a test volume. Verify writing, renaming over an existing file, setting mtimes and reading back as uid 1000. Then remove the test volume, with the share both mounted and unmounted, and verify the folder's files survive. Remove the folder afterwards
+- [x] 5.4 Once the user has put the share's credentials in `.env`, mount a scratch folder on the share as a test volume. Verify writing, renaming over an existing file, setting mtimes and reading back as uid 1000. Then remove the test volume, with the share both mounted and unmounted, and verify the folder's files survive. Remove the folder afterwards
 - [ ] 5.5 With the user's go-ahead, start the transcriber and API on the real storage; verify a new call is archived, transcribed and playable, and that `docker compose ps` shows both services healthy or running
