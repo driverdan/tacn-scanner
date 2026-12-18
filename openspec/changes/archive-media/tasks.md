@@ -2,7 +2,7 @@
 
 ## 1. Waiting calls in the database
 
-- [ ] 1.0 Count, read-only, how many WAVs on the SDR machine's storage (`~/pi-media`) have a RIFF size other than the file size minus 8; verify the count is zero, or revise the completeness check in design.md before going on
+- [ ] 1.0 On a random sample of about 1,000 WAVs from the SDR machine's storage (`~/pi-media`), spread over several days and picked without listing the whole tree, count read-only how many have a RIFF size other than the file size minus 8; verify the count is zero, or revise the completeness check in design.md before going on
 - [ ] 1.1 Add the `pending_calls` model (`json_path`, `start_time`, `old`, `ready`, index on `(ready, old, start_time)`) to `db/models.py`; verify with a test that `make_engine()` adds the table to an existing database and leaves its rows alone
 - [ ] 1.2 Add store functions to add a row (none for a stored call or a duplicate), mark it ready, mark every row old, take the next ready new or old row in order skipping a given set, and remove a row, and make `save_call()` remove the row in its transaction; verify with tests for each, including a rolled-back save
 - [ ] 1.3 Move the call file name pattern from `db/import_jsonl.py` to a public helper in `calls.py`; verify the import tests still pass and a new test covers a name that doesn't match

@@ -84,7 +84,7 @@ CallScanner(source) -> Archiver thread -> copy to archive -> pending_calls row -
 
 ### Copying one call
 1. Read and parse the JSON. If it fails or isn't an object, warn and stop.
-2. Check that the WAV is complete: its RIFF size equals the file size minus 8. This is stricter than `read_wav()`, which accepts truncated data. A task first checks that rule against every WAV on the SDR machine.
+2. Check that the WAV is complete: its RIFF size equals the file size minus 8. This is stricter than `read_wav()`, which accepts truncated data. A task first checks that rule on a sample of the SDR machine's WAVs.
 3. Copy the WAV to `.<name>.part` in the destination directory and `fsync` it. Check that it matches the source's size both before and after the copy, then rename it into place.
 4. Insert a `pending_calls` row with `ready` false, unless the call is already in `calls` or has a row. Every call gets one: `process()` decides what to skip, so the archiver doesn't keep a second copy of those rules.
 5. Write the JSON bytes that were read in step 1 the same way.
@@ -146,7 +146,7 @@ CallScanner(source) -> Archiver thread -> copy to archive -> pending_calls row -
 - **[Two threads write to SQLite]** → WAL and the 30 s busy timeout already cover this; each thread uses its own session.
 - **[The main loop polls `pending_calls`]** → One indexed query per `--interval` (1 s), which adds up to a second to a new call's transcription.
 - **[A row whose files are gone for good stays and warns at every start]** → Rare (a deleted archived file with its original pruned). The README says how to delete such rows.
-- **[The RIFF rule is checked only on 272 test set WAVs]** → Task 1.0 counts it over every WAV on the SDR machine before anything relies on it.
+- **[The RIFF rule is checked only on 272 test set WAVs]** → Task 1.0 checks it on a sample of about 1,000 WAVs from the SDR machine before anything relies on it.
 - **[The archive grows by about 1.8 GB a day]** → The share had about 23 TB free on 2026-12-17.
 
 ## Migration Plan
