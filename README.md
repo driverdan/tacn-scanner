@@ -76,7 +76,7 @@ The media archive keeps the permanent copy of every recording on storage you cho
 
 To set it up, on the transcriber's machine:
 
-1. Put the archive's settings in `.env` next to `compose.yaml`, and `chmod 600 .env` (it holds the share's password):
+1. Put the archive's settings in `.env` next to `compose.yaml`, and `chmod 600 .env` (it holds the share's password). `.env.example` has them with comments: `cp .env.example .env` if you have no `.env` yet, else copy its media archive section into yours.
 
    ```bash
    MEDIA_ARCHIVE_TYPE=cifs

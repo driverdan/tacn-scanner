@@ -9,7 +9,8 @@
 #
 # or add it to COMPOSE_FILE in .env, e.g. COMPOSE_FILE=compose.yaml:compose.rocm.yaml:compose.archive.yaml
 #
-# The volume's settings come from .env (chmod 600 it: the share's password is in there):
+# The volume's settings come from .env (chmod 600 it: the share's password is in there; .env.example has
+# them with comments):
 #
 #   MEDIA_ARCHIVE_TYPE=cifs
 #   MEDIA_ARCHIVE_DEVICE=//192.168.8.96/Scanner
