@@ -10,6 +10,9 @@
 #   api             the web UI (http://127.0.0.1:8001), and the database and the calls' audio over HTTP
 # Any of them can be stopped, restarted or rebuilt without the others. The transcriber catches up on
 # calls recorded while it was down.
+# With compose.archive.yaml, the transcriber copies each call into a media archive (the permanent copy)
+# and transcribes it from there, and the API serves the recordings from the archive; media/ is then
+# temporary. See that file.
 #
 # Settings: config/scanner.conf. Containers run as SCANNER_UID:SCANNER_GID (default 1000:1000);
 # export those (or put them in .env) if your user isn't 1000. Restart a service after editing config/.

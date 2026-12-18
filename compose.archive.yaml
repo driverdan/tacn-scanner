@@ -1,0 +1,39 @@
+# Adds the media archive: the permanent copy of every recording, on storage you choose (an SMB share, NFS
+# or a local directory). The transcriber copies each call from trunk-recorder's media/ (then only read,
+# and safe to prune once a call's JSON is in the archive) into the archive and transcribes it from there,
+# and the API serves the recordings from it. See "Media archive" in README.md.
+#
+# Use it on the transcriber's machine, together with compose.yaml (and any other overrides):
+#
+#   docker compose -f compose.yaml -f compose.archive.yaml up -d --build transcriber api
+#
+# or add it to COMPOSE_FILE in .env, e.g. COMPOSE_FILE=compose.yaml:compose.rocm.yaml:compose.archive.yaml
+#
+# The volume's settings come from .env (chmod 600 it: the share's password is in there):
+#
+#   MEDIA_ARCHIVE_TYPE=cifs
+#   MEDIA_ARCHIVE_DEVICE=//192.168.8.96/Scanner
+#   MEDIA_ARCHIVE_OPTS='username=scanner,password=secret,uid=1000,gid=1000,vers=3.0'
+#
+# or, for a directory on this machine: MEDIA_ARCHIVE_TYPE=none, MEDIA_ARCHIVE_DEVICE=/path/to/dir,
+# MEDIA_ARCHIVE_OPTS=bind. Docker keeps a volume's settings when it is created: to change them, see the
+# README. Never `docker compose down -v`: removing the volume while it is mounted can delete what is on it.
+
+services:
+  transcriber:
+    environment:
+      SCANNER_ARCHIVE_DIR: /archive
+    volumes:
+      - media-archive:/archive
+
+  api:
+    volumes:
+      - media-archive:/data/media:ro    # in place of trunk-recorder-media: the recordings it serves
+
+volumes:
+  media-archive:
+    driver: local
+    driver_opts:
+      type: "${MEDIA_ARCHIVE_TYPE:?set MEDIA_ARCHIVE_TYPE in .env (cifs, nfs, or none for a local directory)}"
+      device: "${MEDIA_ARCHIVE_DEVICE:?set MEDIA_ARCHIVE_DEVICE in .env (e.g. //192.168.8.96/Scanner)}"
+      o: "${MEDIA_ARCHIVE_OPTS:-}"

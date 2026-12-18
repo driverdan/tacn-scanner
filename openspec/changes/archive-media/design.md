@@ -73,7 +73,7 @@ CallScanner(source) -> Archiver thread -> copy to archive -> pending_calls row -
 *Alternative:* have the main loop watch the archive itself. That would mean listing a tree that grows by about 6 million files a year over SMB at each start, and day directories of up to 20,000 entries on every change.
 
 ### New and old calls
-- **The split:** at startup, before the archiver starts, every row is marked `old`. The archiver's first scan finds old calls; every later scan finds new ones.
+- **The split:** at startup, before the archiver starts, every row is marked `old`. The archiver's first scan finds old calls; every later scan finds new ones. The first scan is repeated until it has read the whole source without an error, so a source that is down (or partly unreadable) at startup doesn't turn the calls it missed into new ones.
 - **Archiver order:** new calls first, by when they were found. Then old calls, newest first, so the audio most likely to be played is archived soonest.
 - **Main loop order:** new rows first, then, only with `--backfill`, old rows, each oldest first, as today.
 - **Ordering by time:** both orders use the call's start time from its file name. The pattern moves from `db/import_jsonl.py` (`_KEY`) to a public helper in `calls.py`, which saves 140,000 `stat`s over NFS. A name that doesn't match falls back to the JSON's mtime.
@@ -83,7 +83,8 @@ CallScanner(source) -> Archiver thread -> copy to archive -> pending_calls row -
   - Older calls without a complete WAV are logged and skipped at once, as `process()` does today.
 
 ### Copying one call
-1. Read and parse the JSON. If it fails or isn't an object, warn and stop.
+0. For an old call, first check from names alone whether it is archived already (see Recognising archived calls); if so, nothing is read from the source.
+1. Read and parse the JSON. If it doesn't parse, treat it like an incomplete WAV (it may be mid-write); if it isn't an object, warn and stop.
 2. Check that the WAV is complete: its RIFF size equals the file size minus 8. This is stricter than `read_wav()`, which accepts truncated data. A task first checks that rule on a sample of the SDR machine's WAVs.
 3. Copy the WAV to `.<name>.part` in the destination directory and `fsync` it. Check that it matches the source's size both before and after the copy, then rename it into place.
 4. Insert a `pending_calls` row with `ready` false, unless the call is already in `calls` or has a row. Every call gets one: `process()` decides what to skip, so the archiver doesn't keep a second copy of those rules.
@@ -91,7 +92,7 @@ CallScanner(source) -> Archiver thread -> copy to archive -> pending_calls row -
 6. Set the row's `ready`.
 
 - **Why `ready`:** the main loop takes only ready rows, so it never sees a call whose JSON isn't there yet. A row inserted before the JSON means a JSON in the archive always has a row, even after a kill.
-- **After a kill between steps 4 and 6:** the next start finds the call on the source, archived or not. It copies what is missing and sets `ready`.
+- **After a kill between steps 4 and 6:** at the next start, before scanning, the archiver readies every unready row whose JSON and complete WAV are in the archive, since the source may be pruned by then. If the JSON never got there, the call is still on the source (a pruner only deletes archived calls), and the archiver copies it again.
 - **Modification times** are carried over where the share allows it.
 - **A `.part` left by a kill** is overwritten by the retry.
 
@@ -103,23 +104,23 @@ CallScanner(source) -> Archiver thread -> copy to archive -> pending_calls row -
 - **Cost of skipped calls:** a skipped call, such as an encrypted one, then costs a stat and two small reads at each start.
 
 ### The `pending_calls` table
-- **Contents:** `json_path` (primary key), `start_time`, `old` and `ready`, with an index on `(ready, old, start_time)`. It holds calls that are archived, or being archived, and not yet finished.
+- **Contents:** `json_path` (primary key), `start_time`, `old`, `ready` and `aside_run` (the transcriber run that set it aside), with an index on `(ready, old, start_time)`. It holds calls that are archived, or being archived, and not yet finished.
 - **When a row goes:**
   - In the same transaction as `save_call()`.
   - When `process()` finds the call already done: `json_path` in `done`, or `save_call()` returning False, after which the row is deleted on its own.
   - When `process()` skips the call for something in its JSON: encrypted, no integer talkgroup, or not an object.
 - **Rows are never deleted because a file is missing.** If the archived JSON or WAV can't be found, can't be parsed, or the WAV can't be read, the call is set aside for this run with a warning, and its row stays. An archive that answers but looks empty (a NAS disk not mounted, an empty bind directory) therefore can't wipe the queue.
-- **Set aside for this run:** an in-memory set that the main loop skips when taking the next row. A call that fails with any other error goes there too, so it is tried again at the next start, as now, and doesn't block the queue.
+- **Set aside for this run:** the row's `aside_run` is set to the run's id, and the main loop's query skips rows set aside by its own run, so a large number of them doesn't slow it down. Those warnings are capped at 20 an hour, then counted. A call that fails with any other error goes there too, so it is tried again at the next start, as now, and doesn't block the queue.
 - **Without `--backfill`:** old rows stay untouched, so the table keeps growing while backfill stays off; the README says so.
 - **Schema:** `create_all()` adds the table, so there is no migration.
 
 *Alternative:* no table. The main loop would keep finding calls on the source and read them from the archive. A call archived and then pruned before it was transcribed would be lost at a restart, so the pruner would need two conditions: archived, and in `calls`. The single rule was preferred.
 
 ### Errors and outages
-- **The archive test:** a stat of the archive's root, then writing and deleting a small `.probe` file in it. The write catches a full or read-only archive, which a stat would miss.
-- **Archive outage:** the test fails, or a write fails with `ENOSPC`, `EROFS` or `EDQUOT`. The thread that hit it puts the call back and pauses until the test succeeds, rechecking every 30 s. One message is logged when an outage starts and one when it ends.
+- **The archive test:** a stat of the archive's root, then writing and deleting a small probe file in it, one name per thread. The write catches a full or read-only archive, which a stat would miss.
+- **Archive outage:** the test fails, or a write to the archive fails with `ENOSPC`, `EROFS` or `EDQUOT` (one that names a file elsewhere, such as the model cache, doesn't count). The thread that hit it puts the call back and pauses until the test succeeds, rechecking every 30 s. One message is logged when an outage starts, and one at the first successful copy or transcription after it: a full share can pass the small probe and fail the next copy, and that is still the same outage.
 - **An error on one call while the test passes:**
-  - In the archiver, the call is retried with backoff, from 1 minute up to 30 minutes, without blocking others. It is logged on the first failure and then once an hour. This covers any exception while handling the call, including a JSON in another encoding and source errors such as `EIO` or `ESTALE` from NFS.
+  - In the archiver, the call is retried with backoff, from 1 minute up to 30 minutes, without blocking others. It is logged on the first failure and then once an hour, and at most 20 calls' errors are logged an hour (then a count), so a failing source doesn't log every call. This covers any exception while handling the call, including source errors such as `EIO` or `ESTALE` from NFS. (A JSON that doesn't parse, in any encoding, is treated like an incomplete WAV instead.)
   - In the main loop, the call is set aside for the run, as above.
 - **A source file that has disappeared** is dropped by the archiver.
 - **In `process()`:** with an archive, an `OSError` other than `FileNotFoundError` runs the archive test. That includes the WAV check, where `os.path.exists()`, which hides every error, is replaced by an `os.stat`. The test failing means an outage; passing means an error on this call.

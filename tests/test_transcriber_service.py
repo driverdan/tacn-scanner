@@ -64,7 +64,8 @@ def whisper(monkeypatch):
 def make_args(media, db_url, **kw):
     a = argparse.Namespace(media_dir=str(media), db=db_url, backfill=False, once=False, interval=1.0, model="large-v3",
                            device="cpu", compute_type=None, threads=1, beam_size=5, min_dur=0.6, prompt=None,
-                           prompts=None, context=0, context_window=300.0, color="never", health_file=None)
+                           prompts=None, context=0, context_window=300.0, color="never", health_file=None,
+                           archive_dir=None)
     vars(a).update(kw)
     return a
 
@@ -298,3 +299,400 @@ def test_heartbeat_writes_the_health_file_at_most_every_5s(media, db_url, whispe
     assert not health.exists()
     t.heartbeat(105.0)
     assert health.exists()
+
+
+# With a media archive: the archiver thread copies, pending_calls is the queue, the main loop reads the archive.
+
+CALL_54 = "1027-1794174003.993_856087500.0-call_54"
+
+
+@pytest.fixture
+def arc(tmp_path):
+    a = tmp_path / "archive"
+    a.mkdir()
+    return a
+
+
+def archived(media, arc, db_url, **kw):
+    t = Transcriber(make_args(media, db_url, archive_dir=str(arc), **kw))
+    t.model = service.load_model("large-v3", device="cpu")
+    return t
+
+
+def queue(db_url, arc, name=CALL_45, old=False, json_edit=None, ready=True):
+    """Put a call in the archive with its pending_calls row, as the archiver leaves it; returns its key."""
+    from tacn_scanner.db.store import add_pending, mark_ready
+    path = copy_call(arc, name, json_edit=json_edit)
+    key = os.path.relpath(path, arc)
+    eng = make_engine(db_url)
+    add_pending(eng, key, float(name.split("-")[1].split("_")[0]), old=old)
+    if ready:
+        mark_ready(eng, key)
+    eng.dispose()
+    return key
+
+
+def rows(db_url):
+    from tacn_scanner.db.models import PendingCall
+    eng = make_engine(db_url)
+    with Session(eng) as s:
+        out = {r.json_path: (r.old, r.ready) for r in s.scalars(select(PendingCall))}
+    eng.dispose()
+    return out
+
+
+def aside(db_url):
+    """The json_paths of rows some run has set aside."""
+    from tacn_scanner.db.models import PendingCall
+    eng = make_engine(db_url)
+    with Session(eng) as s:
+        out = set(s.scalars(select(PendingCall.json_path).where(PendingCall.aside_run.is_not(None))))
+    eng.dispose()
+    return out
+
+
+def run_cli(monkeypatch, media, arc, db_url, *extra):
+    monkeypatch.setattr("sys.argv", ["tacn_scanner.transcriber", "--media-dir", str(media), "--archive-dir", str(arc),
+                                     "--db", db_url, "--color", "never", "--device", "cpu", "--interval", "0.05",
+                                     *extra])
+    cli.main()
+
+
+def test_archive_dir_from_the_environment_and_empty_means_none(monkeypatch, media, db_url):
+    seen = []
+    monkeypatch.setattr(cli, "Transcriber", lambda a: seen.append(a.archive_dir) or SimpleNamespace(
+        stop=None, run=lambda: None))
+    monkeypatch.setattr(cli.signal, "signal", lambda *a: None)
+    monkeypatch.setattr("sys.argv", ["x", "--media-dir", str(media)])
+    for value, expected in (("/archive", "/archive"), ("", None)):
+        monkeypatch.setenv("SCANNER_ARCHIVE_DIR", value)
+        cli.main()
+        assert seen[-1] == expected
+
+
+def test_once_with_an_archive_copies_transcribes_and_exits(media, arc, db_url, whisper, monkeypatch):
+    copy_call(media)
+    copy_call(media, CALL_54)
+    run_cli(monkeypatch, media, arc, db_url, "--once")
+    keys = [c.json_path for c, _ in stored(db_url)]
+    assert sorted(keys) == sorted(os.path.join(DAY, n + ".json") for n in (CALL_45, CALL_54))
+    assert all(os.path.exists(os.path.join(arc, k)) for k in keys)
+    assert rows(db_url) == {}
+
+
+def test_call_whose_original_was_deleted_is_transcribed_after_a_restart(media, arc, db_url, whisper, monkeypatch):
+    from tacn_scanner.transcriber.archive import Archiver
+    path = copy_call(media)
+    eng = make_engine(db_url)
+    a = Archiver(str(media), str(arc), eng, set(), __import__("threading").Event(), once=True, interval=0.0)
+    a.run()                                         # archived and queued by an earlier run, then pruned
+    eng.dispose()
+    os.unlink(path)
+    os.unlink(path[:-5] + ".wav")
+    run_cli(monkeypatch, media, arc, db_url, "--once")
+    [(call, _)] = stored(db_url)
+    assert call.json_path == os.path.join(DAY, CALL_45 + ".json") and rows(db_url) == {}
+
+
+def test_new_calls_before_old_ones_and_old_ones_only_with_backfill(media, arc, db_url, whisper):
+    from tacn_scanner.db.store import mark_all_old
+    old = queue(db_url, arc, CALL_54, old=True)
+    new = queue(db_url, arc, CALL_45)
+    unready = queue(db_url, arc, "1027-1794174351.004_856087500.0-call_147", ready=False)
+    t = archived(media, arc, db_url, backfill=True)
+    assert t.next_archived() == new                # new first, though it started later
+    t.set_aside(new, "test")
+    assert t.next_archived() == old
+    t.set_aside(old, "test")
+    assert t.next_archived() is None               # not ready: never taken
+    assert unready in rows(db_url)
+    t = archived(media, arc, db_url, backfill=False)
+    mark_all_old(t.db)
+    assert t.next_archived() is None               # old rows wait for --backfill
+    assert set(rows(db_url)) == {old, new, unready}
+
+
+@pytest.mark.parametrize(("edit", "name"), [
+    (lambda c: {**c, "encrypted": 1}, "encrypted"),
+    (lambda c: [c], "not an object"),
+    (lambda c: {**c, "talkgroup": "1027"}, "talkgroup"),
+])
+def test_skipped_archived_calls_lose_their_row(media, arc, db_url, whisper, edit, name):
+    key = queue(db_url, arc, json_edit=edit)
+    t = archived(media, arc, db_url)
+    assert t.process(os.path.join(arc, key)) is True
+    assert rows(db_url) == {} and whisper.calls == [] and stored(db_url) == []
+
+
+def test_already_stored_call_loses_its_row(media, arc, db_url, whisper):
+    key = queue(db_url, arc)
+    t = archived(media, arc, db_url)
+    t.done.add(key)
+    assert t.process(os.path.join(arc, key)) is True
+    assert rows(db_url) == {}
+
+
+def test_stored_call_loses_its_row(media, arc, db_url, whisper):
+    key = queue(db_url, arc)
+    t = archived(media, arc, db_url)
+    assert t.process(os.path.join(arc, key)) is True
+    [(call, _)] = stored(db_url)
+    assert call.json_path == key and call.audio_path == key[:-5] + ".wav" and rows(db_url) == {}
+
+
+@pytest.mark.parametrize("damage", ["json", "wav", "truncated", "both"])
+def test_missing_or_unreadable_archived_files_keep_the_row_and_dont_block(media, arc, db_url, whisper, damage, capsys):
+    bad = queue(db_url, arc, CALL_54)
+    good = queue(db_url, arc, CALL_45)
+    p = os.path.join(arc, bad)
+    if damage in ("json", "both"):
+        os.unlink(p)
+    if damage in ("wav", "both"):
+        os.unlink(p[:-5] + ".wav")
+    if damage == "truncated":
+        truncate_wav(p)
+    t = archived(media, arc, db_url)
+    for _ in range(3):
+        key = t.next_archived()
+        if key:
+            assert t.process(os.path.join(arc, key)) is True
+    assert [c.json_path for c, _ in stored(db_url)] == [good]
+    assert set(rows(db_url)) == {bad} and aside(db_url) == {bad}
+    assert "leaving" in capsys.readouterr().err
+
+
+def test_archive_with_every_file_gone_deletes_no_row(media, arc, db_url, whisper):
+    keys = {queue(db_url, arc, n) for n in (CALL_45, CALL_54)}
+    shutil.rmtree(os.path.join(arc, "tacn"))       # e.g. the NAS's disk not mounted under the share
+    t = archived(media, arc, db_url)
+    while (key := t.next_archived()) is not None:
+        t.process(os.path.join(arc, key))
+    assert set(rows(db_url)) == keys and stored(db_url) == []
+
+
+def test_outage_between_json_and_wav_keeps_the_row_and_retries(media, arc, db_url, whisper, monkeypatch):
+    key = queue(db_url, arc)
+    wav = os.path.join(arc, key[:-5] + ".wav")
+    real_stat, down = os.stat, [True]
+
+    def stat(p, *a, **k):
+        if p == wav and down[0]:
+            raise OSError(112, "Host is down")
+        return real_stat(p, *a, **k)
+    monkeypatch.setattr(os, "stat", stat)
+    t = archived(media, arc, db_url)
+    with pytest.raises(OSError):
+        t.process(os.path.join(arc, key))
+    assert rows(db_url) == {key: (False, True)} and aside(db_url) == set()
+    waits = []
+    monkeypatch.setattr(service, "is_down", lambda root, e: True)
+    monkeypatch.setattr(service.Outage, "wait", lambda self, e: waits.append(e) or down.__setitem__(0, False) or True)
+    monkeypatch.setattr(service, "Archiver", IdleArchiver)
+    t.args.once = t.args.backfill = True        # rows from before this start are old
+    t.run_archived()
+    assert len(waits) == 1 and [c.json_path for c, _ in stored(db_url)] == [key] and rows(db_url) == {}
+
+
+class IdleArchiver:
+    """Stands in for the archive thread: already finished, archives nothing."""
+
+    def __init__(self, *a, **k):
+        import threading
+        self.finished, self.error, self.thread = threading.Event(), None, None
+        self.finished.set()
+
+    def start(self):
+        pass
+
+    def alive(self):
+        return False
+
+
+def test_a_failing_call_is_set_aside_and_once_still_exits(media, arc, db_url, whisper, monkeypatch, capsys):
+    whisper.fail_on = {"cpu"}
+    key = queue(db_url, arc)
+    monkeypatch.setattr(service, "Archiver", IdleArchiver)
+    t = archived(media, arc, db_url, once=True, backfill=True)
+    t.run_archived()
+    assert aside(db_url) == {key} and key in rows(db_url)
+    assert "cpu failed" in capsys.readouterr().err
+
+
+def test_dead_archiver_thread_ends_the_run_with_status_1(media, arc, db_url, whisper, monkeypatch):
+    class Dead(IdleArchiver):
+        def __init__(self, *a, **k):
+            super().__init__()
+            self.finished.clear()
+            self.error = RuntimeError("bug")
+    monkeypatch.setattr(service, "Archiver", Dead)
+    t = archived(media, arc, db_url)
+    with pytest.raises(SystemExit) as e:
+        t.run_archived()
+    assert e.value.code == 1
+
+
+def test_archiver_starts_after_the_import(media, arc, db_url, whisper, monkeypatch):
+    t = archived(media, arc, db_url, once=True, backfill=True)
+    started = []
+    monkeypatch.setattr(t, "import_old_transcripts", lambda: started.append(t.archiver))
+    monkeypatch.setattr(service, "Archiver", IdleArchiver)
+    t.run()
+    assert started == [None] and isinstance(t.archiver, IdleArchiver)
+
+
+def test_stop_during_a_copy_exits_cleanly(media, arc, db_url, whisper, monkeypatch):
+    import threading
+
+    from tacn_scanner.transcriber import archive
+    copy_call(media)
+    real, t = archive.copy_into, archived(media, arc, db_url)
+    in_copy = threading.Event()
+
+    def slow(*a):
+        in_copy.set()
+        t.stop()
+        return real(*a)
+    monkeypatch.setattr(archive, "copy_into", slow)
+    runner = threading.Thread(target=t.run)
+    runner.start()
+    runner.join(20)
+    assert not runner.is_alive() and in_copy.is_set()
+    assert not t.archiver.alive()
+    assert not [f for _, _, fs in os.walk(arc) for f in fs if f.endswith(".part")]
+
+
+def test_backlog_warning_counts_ready_new_rows(media, arc, db_url, whisper, capsys):
+    from tacn_scanner.db.store import add_pending, mark_ready
+    key = queue(db_url, arc)
+    eng = make_engine(db_url)
+    for i in range(4):
+        add_pending(eng, f"tacn/x{i}.json", float(i))
+        mark_ready(eng, f"tacn/x{i}.json")
+    eng.dispose()
+    archived(media, arc, db_url).process(os.path.join(arc, key))
+    assert "transcription backlog 4 calls" in capsys.readouterr().err
+
+
+def test_a_call_isnt_taken_before_its_json_is_archived_with_both_threads_running(media, arc, db_url, whisper,
+                                                                                 monkeypatch):
+    import threading
+
+    from tacn_scanner.transcriber import archive
+    real, in_json, release = archive.copy_into, threading.Event(), threading.Event()
+
+    def slow_json(s, d, data=None):
+        if d.endswith(".json"):
+            in_json.set()
+            assert release.wait(10)
+        return real(s, d, data)
+    monkeypatch.setattr(archive, "copy_into", slow_json)
+    t = Transcriber(make_args(media, db_url, archive_dir=str(arc), interval=0.05))
+    runner = threading.Thread(target=t.run)
+    runner.start()
+    try:
+        deadline = time.time() + 10
+        while t.archiver is None and time.time() < deadline:
+            time.sleep(0.01)
+        copy_call(media)                            # a new call, found while both threads run
+        assert in_json.wait(10)
+        key = os.path.join(DAY, CALL_45 + ".json")
+        assert rows(db_url) == {key: (False, False)}  # queued, not ready: the main loop leaves it alone
+        time.sleep(0.3)
+        assert stored(db_url) == []
+        release.set()
+        while not stored(db_url) and time.time() < deadline:
+            time.sleep(0.05)
+        assert [c.json_path for c, _ in stored(db_url)] == [key]
+    finally:
+        release.set()
+        t.stop()
+        runner.join(20)
+    assert not runner.is_alive()
+
+
+def test_the_import_still_heartbeats_with_an_archive(media, arc, db_url, whisper, monkeypatch, tmp_path):
+    (tmp_path / "transcripts.jsonl").write_text("")
+    monkeypatch.setattr(service, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(service, "Archiver", IdleArchiver)
+    t = archived(media, arc, db_url, once=True, backfill=True, health_file=str(tmp_path / "alive"))
+    beats = []
+
+    def import_jsonl(engine, path, media_dir, progress=None):
+        progress(500, 1000)                         # as after each committed batch
+        return {"calls": 0, "transmissions": 0, "with_json": 0, "stopped": False}
+    monkeypatch.setattr(service, "import_jsonl", import_jsonl)
+    real = t.heartbeat
+    monkeypatch.setattr(t, "heartbeat", lambda now: beats.append(t.archiver) or real(now))
+    t.run()
+    assert beats and beats[0] is None              # beating during the import, before the archiver started
+    assert (tmp_path / "alive").exists() and (tmp_path / "transcripts.jsonl.imported").exists()
+
+
+def test_set_aside_logging_is_capped(media, arc, db_url, whisper, capsys):
+    from tacn_scanner.transcriber.archive import MAX_ERRORS, RELOG
+    t = archived(media, arc, db_url)
+    for i in range(MAX_ERRORS + 5):
+        t.note_aside(f"call {i}", now=0.0)
+    t.note_aside("later", now=RELOG)
+    err = capsys.readouterr().err
+    assert err.count("warning: call") == MAX_ERRORS and "5 more calls left" in err and "later" in err
+
+
+def test_an_outage_wait_ends_when_the_archiver_dies(media, arc, db_url, whisper, monkeypatch):
+    key = queue(db_url, arc)
+
+    class DiesDuringOutage(IdleArchiver):
+        def __init__(self, *a, **k):
+            super().__init__()
+            self.finished.clear()
+            self.up = True
+
+        def alive(self):
+            return self.up
+    monkeypatch.setattr(service, "Archiver", DiesDuringOutage)
+    monkeypatch.setattr(service, "is_down", lambda root, e: True)
+
+    def wait(self, e):
+        t.archiver.up = False
+        assert self.stop()                       # the wait sees the dead thread and returns
+        return False
+    monkeypatch.setattr(service.Outage, "wait", wait)
+    t = archived(media, arc, db_url, backfill=True)
+    wav, real = os.path.join(arc, key[:-5] + ".wav"), os.stat
+    monkeypatch.setattr(os, "stat", lambda p, *a, **k: (_ for _ in ()).throw(OSError(112, "Host is down"))
+                        if p == wav else real(p, *a, **k))
+    with pytest.raises(SystemExit):
+        t.run_archived()
+
+
+def test_a_database_error_while_setting_aside_doesnt_end_the_run(media, arc, db_url, whisper, monkeypatch, capsys):
+    t = archived(media, arc, db_url)
+    monkeypatch.setattr(service, "set_aside", lambda *a: (_ for _ in ()).throw(RuntimeError("database is locked")))
+    monkeypatch.setattr(t.stop_event, "wait", lambda s: None)
+    assert t.set_aside("tacn/x.json", "test") is True
+    assert "can't set tacn/x.json aside" in capsys.readouterr().err
+
+
+def test_backlog_warning_leaves_out_calls_set_aside(media, arc, db_url, whisper, capsys):
+    from tacn_scanner.db.store import add_pending, mark_ready
+    key = queue(db_url, arc)
+    t = archived(media, arc, db_url)
+    eng = make_engine(db_url)
+    for i in range(4):
+        add_pending(eng, f"tacn/x{i}.json", float(i))
+        mark_ready(eng, f"tacn/x{i}.json")
+    eng.dispose()
+    for i in range(2):
+        t.set_aside(f"tacn/x{i}.json", "test")
+    t.process(os.path.join(arc, key))
+    assert "transcription backlog" not in capsys.readouterr().err   # 2 left, not 4
+
+
+def test_set_aside_count_is_reported_at_the_end(media, arc, db_url, whisper, monkeypatch, capsys):
+    from tacn_scanner.transcriber.archive import MAX_ERRORS
+    monkeypatch.setattr(service, "Archiver", IdleArchiver)
+    t = archived(media, arc, db_url, once=True, backfill=True)
+    for i in range(MAX_ERRORS + 2):
+        t.note_aside(f"call {i}")
+    t.run_archived()
+    assert "2 more calls left for the next start" in capsys.readouterr().err

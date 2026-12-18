@@ -2,18 +2,15 @@
 import datetime as dt
 import json
 import os
-import re
 import sys
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from tacn_scanner.calls import call_start_time, call_stop_time, load_call, transmissions
+from tacn_scanner.calls import CALL_NAME, call_start_time, call_stop_time, load_call, transmissions
 from tacn_scanner.db.models import Call, Talkgroup, Transmission
 from tacn_scanner.db.store import done_calls
 from tacn_scanner.db.talkgroups import sync_talkgroups
-
-_KEY = re.compile(r"(\d+)-(\d+(?:\.\d+)?)_(\d+(?:\.\d+)?)-call_\d+\.json$")
 
 
 def _jsonl_calls(path):
@@ -56,7 +53,7 @@ def import_jsonl(engine, path, media_dir, batch=500, progress=None):
         s.commit()
         known = set(s.scalars(select(Talkgroup.tgid)))
         for n, (key, recs) in enumerate(calls, 1):
-            m = _KEY.search(key)
+            m = CALL_NAME.search(key)
             meta = None
             try:
                 meta = load_call(os.path.join(media_dir, key))

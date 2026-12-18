@@ -1,8 +1,12 @@
-"""The transcriber's main loop: watch for finished calls, transcribe each one and store it in the database."""
+"""The transcriber's main loop: watch for finished calls, transcribe each one and store it in the database.
+
+With a media archive (--archive-dir), an Archiver thread (archive.py) copies calls there and queues them in
+pending_calls, and the main loop takes its calls from that table and reads them from the archive."""
 import datetime as dt
 import json
 import os
 import signal
+import threading
 import time
 import wave
 
@@ -10,9 +14,10 @@ from tacn_scanner.calls import call_start_time, call_stop_time, load_call, trans
 from tacn_scanner.db.engine import make_engine
 from tacn_scanner.db.import_jsonl import import_jsonl
 from tacn_scanner.db.models import Call, Transmission
-from tacn_scanner.db.store import done_calls, save_call
+from tacn_scanner.db.store import count_pending, done_calls, mark_all_old, next_pending, remove_pending, save_call, set_aside
 from tacn_scanner.db.talkgroups import TalkgroupSync
 from tacn_scanner.settings import DATA_DIR
+from tacn_scanner.transcriber.archive import MAX_ERRORS, RELOG, Archiver, Outage, is_down
 from tacn_scanner.transcriber.audio import read_wav
 from tacn_scanner.transcriber.console import TalkgroupColors, log, use_color
 from tacn_scanner.transcriber.discovery import CallScanner, mtime_of, wav_settled
@@ -36,7 +41,15 @@ class Transcriber:
         self.prompts = Prompts(None if args.prompt is not None else args.prompts, args.context, args.context_window)
         if args.prompt is not None:
             self.prompts.default = args.prompt
-        self.scanner = CallScanner(args.media_dir)
+        # With an archive, calls are read from (and their paths stored relative to) the archive; the media dir
+        # is only read, by the archiver.
+        self.archive = args.archive_dir or None
+        self.media_dir = self.archive or args.media_dir
+        self.scanner = None if self.archive else CallScanner(args.media_dir)
+        self.archiver = None
+        self.run_id = time.time()
+        self.aside_log = [None, 0, 0]  # [window start, logged in it, not logged]: see note_aside()
+        self.stop_event = threading.Event()
         self.done = done_calls(self.db)
         # trunk-recorder writes the call JSON first, then copies the WAV in from its temp dir, so a new
         # call waits in `pending` until its WAV exists and has stopped changing.
@@ -48,12 +61,51 @@ class Transcriber:
         self.last_beat = 0.0
 
     def rel(self, path):
-        return os.path.relpath(path, self.args.media_dir)
+        return os.path.relpath(path, self.media_dir)
 
     def stop(self, signum=None, _frame=None):
         if not self.stopping:
             log(f"{signal.Signals(signum).name if signum else 'stop'} received: finishing the current call, then exiting")
         self.stopping = True
+        self.stop_event.set()
+
+    def skipped(self, key):
+        """Finished with a call without storing it (already stored, or not one to transcribe)."""
+        if self.archive:
+            remove_pending(self.db, key)
+        return True
+
+    def set_aside(self, key, why):
+        """With an archive: leave a call (and its row) for the next start, without blocking the others: its
+        row is marked with this run's id, which next_pending() skips."""
+        self.note_aside(f"leaving {key} for the next start: {why}")
+        try:
+            set_aside(self.db, key, self.run_id)
+        except Exception as e:  # the database itself failing (locked, disk full): wait, then carry on
+            log(f"error: can't set {key} aside in the database ({e!r}); waiting 5s")
+            self.stop_event.wait(5)
+        return True
+
+    def note_aside(self, msg, now=None):
+        """Log a call set aside, but at most MAX_ERRORS an hour: an archive that has lost its files would
+        otherwise log every waiting call, then the number not logged."""
+        now = time.monotonic() if now is None else now
+        w = self.aside_log
+        if w[0] is None or now - w[0] >= RELOG:
+            self.report_aside(now, force=True)
+            w[:] = [now, 0, 0]
+        if w[1] < MAX_ERRORS:
+            w[1] += 1
+            log(f"warning: {msg}")
+        else:
+            w[2] += 1
+
+    def report_aside(self, now, force=False):
+        """Log how many set-aside calls weren't logged, once their hour is over (or now, if `force`)."""
+        w = self.aside_log
+        if w[2] and (force or now - w[0] >= RELOG):
+            log(f"warning: {w[2]} more calls left for the next start (not logged one by one)")
+            w[:] = [now, 0, 0]
 
     def heartbeat(self, now):
         """Touch the health file (at most every 5 s) so `--healthcheck` can tell the loop is alive."""
@@ -72,32 +124,47 @@ class Transcriber:
         False if its WAV isn't complete yet (try again later). Raises if the call failed."""
         args, key = self.args, self.rel(path)
         if key in self.done:
-            return True
+            return self.skipped(key)
         try:
             call = load_call(path)
-        except (OSError, json.JSONDecodeError) as e:
+        except (FileNotFoundError, json.JSONDecodeError) as e:
+            if self.archive:  # its row stays: a missing file never empties the queue
+                return self.set_aside(key, e)
+            log(f"warning: skipping {key}: {e}")
+            return True
+        except OSError as e:
+            if self.archive:
+                raise  # run() tells an outage from a problem with this file
             log(f"warning: skipping {key}: {e}")
             return True
         if not isinstance(call, dict):
             log(f"warning: skipping {key}: not a call JSON")
-            return True
+            return self.skipped(key)
         if call.get("encrypted"):
-            return True
+            return self.skipped(key)
         tg, tag = call.get("talkgroup"), call.get("talkgroup_tag") or ""
         if type(tg) is not int:  # calls.tgid can't be empty: don't spend Whisper on a call that can't be stored
             log(f"warning: skipping {key}: talkgroup {tg!r} is not a number")
-            return True
+            return self.skipped(key)
         audio_path = wav_of(path)
-        if not os.path.exists(audio_path):
-            log(f"warning: skipping {key}: no .wav (is compressWav on?)")
-            return True
+        try:
+            os.stat(audio_path)  # not os.path.exists(), which says False for any error, an outage included
+        except OSError as e:
+            if not self.archive:
+                log(f"warning: skipping {key}: no .wav (is compressWav on?)")
+                return True
+            if not isinstance(e, FileNotFoundError):
+                raise  # run_archived() tells an outage from a problem with this file
+            return self.set_aside(key, "no .wav in the archive")
 
         txs = transmissions(call)
         t_call = call_start_time(call)
         started = time.time()
         try:
             audio = read_wav(audio_path)
-        except (EOFError, wave.Error):
+        except (EOFError, wave.Error) as e:
+            if self.archive:  # archived WAVs are complete: this one is damaged
+                return self.set_aside(key, f"unreadable .wav ({e!r})")
             return False  # still being copied into place
         dur = len(audio) / 16000
         words = [[] for _ in txs]
@@ -134,8 +201,9 @@ class Transcriber:
         if shown:
             print("\n".join(shown), flush=True)
         self.done.add(key)
-        if len(self.pending) > 3:
-            log(f"warning: transcription backlog {len(self.pending)} calls (last {dur:.1f}s call took {proc:.1f}s)")
+        backlog = count_pending(self.db, old=False, run=self.run_id) if self.archive else len(self.pending)
+        if backlog > 3:
+            log(f"warning: transcription backlog {backlog} calls (last {dur:.1f}s call took {proc:.1f}s)")
         return True
 
     def transcribe(self, audio, prompt):
@@ -208,6 +276,8 @@ class Transcriber:
         if self.stopping:
             log("stopped during the import")
             return
+        if self.archive:
+            return self.run_archived()
         existing = [p for p in self.scanner.scan() if self.rel(p) not in self.done]
         if args.backfill:
             self.backlog = sorted(existing, key=mtime_of, reverse=True)
@@ -240,4 +310,59 @@ class Transcriber:
                         self.retry_at[path] = time.time() + 2
             except Exception as e:  # keep watching even if one call's audio is bad
                 log(f"error: {self.rel(path)}: {e!r}")
+        log(f"stopped: {len(self.done)} calls in the database")
+
+    def next_archived(self):
+        """The next archived call to transcribe: new ones first, then (with --backfill) old ones."""
+        key = next_pending(self.db, old=False, run=self.run_id)
+        if key is None and self.args.backfill:
+            key = next_pending(self.db, old=True, run=self.run_id)
+        return key
+
+    def run_archived(self):
+        """The main loop with an archive: the Archiver thread copies calls and queues them in pending_calls,
+        and this loop transcribes them from the archive. Exits with status 1 if the archiver thread dies."""
+        args = self.args
+        mark_all_old(self.db)  # rows from before this start wait behind new calls (and for --backfill)
+        waiting = count_pending(self.db, old=True)
+        self.archiver = Archiver(args.media_dir, self.archive, self.db, self.done, self.stop_event,
+                                 once=args.once, interval=args.interval)
+        self.archiver.start()
+        log(f"copying calls from {args.media_dir} to {self.archive} and transcribing them from there; "
+            f"{waiting} archived calls waiting from before"
+            + (" (transcribing them oldest first; new calls jump the queue)" if args.backfill
+               else " (skipped; --backfill to include)"))
+        self.model = load_model(args.model, args.compute_type, args.threads, args.device)
+        # An outage wait also ends if the archiver dies meanwhile, so that the check below sees it.
+        outage = Outage(self.archive, "transcription",
+                        lambda: self.stopping or not (self.archiver.alive() or self.archiver.finished.is_set()),
+                        tick=lambda: self.heartbeat(time.time()))
+        while not self.stopping:
+            self.heartbeat(time.time())
+            self.report_aside(time.monotonic())
+            if not self.archiver.alive() and not self.archiver.finished.is_set():
+                log(f"error: the archiver thread died ({self.archiver.error!r}); exiting so that the container restarts")
+                raise SystemExit(1)
+            key = self.next_archived()
+            if key is None and args.once and self.archiver.finished.is_set():
+                key = self.next_archived()  # once more, now that the archiver has finished
+                if key is None:
+                    break
+            if key is None:
+                self.stop_event.wait(max(0.05, args.interval))
+                continue
+            try:
+                self.process(os.path.join(self.archive, key))
+                outage.ok()
+            except OSError as e:
+                if is_down(self.archive, e):
+                    outage.wait(e)  # then the same call again
+                else:
+                    self.set_aside(key, f"error {e!r}")
+            except Exception as e:  # keep going even if one call's audio is bad; tried again at the next start
+                self.set_aside(key, f"error {e!r}")
+        self.stop_event.set()
+        if self.archiver.thread:
+            self.archiver.thread.join(timeout=30)
+        self.report_aside(time.monotonic(), force=True)
         log(f"stopped: {len(self.done)} calls in the database")

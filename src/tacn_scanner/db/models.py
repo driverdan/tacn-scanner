@@ -8,6 +8,8 @@
                  and trunk-recorder's whole call JSON (`meta`)
   transmissions  one row per transmission in a call: radio ID, offset into the call's audio,
                  duration, text and per-word probabilities
+  pending_calls  calls copied to the media archive and not yet finished by the transcriber: its queue
+                 when an archive is configured (transcriber/archive.py)
 
 Times are Unix epoch seconds (float).
 """
@@ -75,3 +77,18 @@ class Transmission(Base):
     call: Mapped[Call] = relationship(back_populates="transmissions")
 
     __table_args__ = (Index("ix_transmissions_tgid_start", "tgid", "start_time"), {"sqlite_autoincrement": True})
+
+
+class PendingCall(Base):
+    """A call in the media archive that the transcriber hasn't finished. The archiver inserts it before
+    the call's JSON is written to the archive and sets `ready` after, so a JSON in the archive always has
+    a row, and the transcriber takes only rows whose files are all there. The row goes when the call is
+    stored or skipped for its content; never because a file is missing."""
+    __tablename__ = "pending_calls"
+    json_path: Mapped[str] = mapped_column(String(512), primary_key=True)  # relative to the archive
+    start_time: Mapped[float] = mapped_column(Float)   # from the file name (else the JSON's mtime): the order
+    old: Mapped[bool] = mapped_column(Boolean, default=False)    # found before this start: transcribed only with --backfill
+    ready: Mapped[bool] = mapped_column(Boolean, default=False)  # the archived JSON and WAV are both in place
+    aside_run: Mapped[float | None] = mapped_column(Float)      # the transcriber run that set it aside, if any
+
+    __table_args__ = (Index("ix_pending_calls_ready_old_start", "ready", "old", "start_time"),)

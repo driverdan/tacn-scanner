@@ -4,7 +4,7 @@ The split is what the test set's WER results were measured with: these tests pin
 so a change to it shows up here first (and then needs a test set run)."""
 import pytest
 
-from tacn_scanner.calls import call_start_time, call_stop_time, transmissions, wav_of
+from tacn_scanner.calls import call_start_time, call_stop_time, name_start_time, transmissions, wav_of
 
 
 @pytest.mark.parametrize(("call", "start", "stop"), [
@@ -91,3 +91,13 @@ def test_transmissions_with_neither_list_is_the_whole_call():
 
 def test_wav_of():
     assert wav_of("a/b-call_1.json") == "a/b-call_1.wav"
+
+
+@pytest.mark.parametrize(("path", "start"), [
+    ("tacn/2026/12/1/1027-1794173976.881_857712500.0-call_45.json", 1794173976.881),
+    ("1225-1797026244_854387500.0-call_30426.json", 1797026244.0),
+    ("tacn/2026/12/1/notes.json", None),
+    ("1027-1794173976.881_857712500.0-call_45.wav", None),
+])
+def test_name_start_time(path, start):
+    assert name_start_time(path) == start
