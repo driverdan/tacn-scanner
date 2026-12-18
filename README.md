@@ -172,7 +172,7 @@ The page gets updates over a WebSocket. If the connection drops, it reconnects o
 
 ### API
 
-The `api` service also serves the web UI and the database at http://127.0.0.1:8001, by default to this machine only. To reach it from other machines, put `API_ADDR=0.0.0.0` in `.env` (and `API_PORT=…` for another port), then `docker compose up -d api`. It has no authentication, so open it only to a network you trust. Interactive documentation, where every endpoint can be tried, is at http://127.0.0.1:8001/docs.
+The `api` service also serves the web UI and the database at http://127.0.0.1:8001, by default to this machine only. To reach it from other machines, put `API_ADDR=0.0.0.0` in `.env` (and `API_PORT=…` for another port), then `docker compose up -d api`. It has no authentication, so open it only to a network you trust. (`/robots.txt` asks crawlers to stay out, but that stops nobody.) Interactive documentation, where every endpoint can be tried, is at http://127.0.0.1:8001/docs.
 
 | Endpoint | What |
 |---|---|

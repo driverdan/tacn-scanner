@@ -345,3 +345,10 @@ def test_list_filters_include_empty_transmissions_only_on_request(client, api_en
         assert s.get(Transmission, 4).text == ""
     assert 4 in {i["id"] for i in client.get("/api/transmissions?empty=true").json()["items"]}
     assert not StreamFilters().match(Feed(api_env[0]).fetch(3, 4)[0])  # the feed never sends empty ones
+
+
+def test_robots_txt_disallows_everything(client):
+    r = client.get("/robots.txt")
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/plain")
+    assert r.text == "User-agent: *\nDisallow: /\n"
